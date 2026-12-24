@@ -3,7 +3,7 @@
 const storage = require('./storage');
 const { normalizeObject, flattenObjectWithChildren } = require('./parser');
 const { validateProject } = require('./validator');
-const { buildProjectTree, compileProjectToRbxlx, previewObjectXml } = require('./compiler');
+const { buildProjectTree, compileProjectToRbxlxFile, previewObjectXml } = require('./compiler');
 const { validateRobloxXml, fixEnumTagsToTokens } = require('./xmlValidator');
 const { decompileRbxlxToObjects } = require('./decompiler');
 const { ASSET_TYPES } = require('./constants');
@@ -672,21 +672,35 @@ async function executeTool(toolName, args = {}, context = {}) {
           summary: validation.summary,
         },
       });
-      return { project_id: args.project_id, ...validation };
+      return {
+        project_id: args.project_id,
+        ...validation,
+        issues: validation.issues.slice(0, 200),
+        issuesTruncated: validation.issues.length > 200,
+        totalIssueCount: validation.issues.length,
+      };
     }
 
     case 'project_compile': {
       const project = storage.getProject(args.project_id);
       const objects = storage.listObjects(args.project_id);
-      const compiled = compileProjectToRbxlx(project, objects, {
-        strict: args.strict !== false,
-      });
-
       const defaultName = `${project.id}-${Date.now()}.rbxlx`;
-      const buildInfo = storage.saveBuildFile(
+      const target = storage.prepareBuildFileTarget(
         args.project_id,
-        args.output_filename || defaultName,
-        compiled.xml
+        args.output_filename || defaultName
+      );
+      const compiled = await compileProjectToRbxlxFile(
+        project,
+        objects,
+        target.filePath,
+        { strict: args.strict !== false }
+      );
+      const buildInfo = storage.registerBuildFileFromPath(
+        target.projectId,
+        target.filename,
+        target.filePath,
+        compiled.sizeBytes,
+        compiled.sha256
       );
 
       const downloadUrl = buildDownloadUrl(args.project_id, buildInfo.filename, context);
@@ -735,7 +749,12 @@ async function executeTool(toolName, args = {}, context = {}) {
         totalXmlItems: buildRecord.totalItems,
         objectCount: buildRecord.objectCount,
         orphanCount: buildRecord.orphanCount,
-        validation: compiled.validation,
+        validation: {
+          ...compiled.validation,
+          issues: compiled.validation.issues.slice(0, 100),
+          issuesTruncated: compiled.validation.issues.length > 100,
+          totalIssueCount: compiled.validation.issues.length,
+        },
         storage: storage.mongoSync.getStatus().backend,
         downloadUrl,
         message: `Your Roblox project is ready! Download: ${downloadUrl}`,

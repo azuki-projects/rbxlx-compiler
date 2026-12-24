@@ -268,6 +268,37 @@ async function saveBuildFile(projectId, filename, xmlContent, meta) {
   });
 }
 
+async function saveBuildFileFromPath(projectId, filename, filePath, meta) {
+  const pid = String(projectId);
+  const fname = String(filename);
+  return withDb(async (db, bucket) => {
+    const existing = await bucket
+      .find({ 'metadata.projectId': pid, filename: fname })
+      .toArray();
+    for (const f of existing) {
+      await bucket.delete(f._id);
+    }
+
+    await new Promise((resolve, reject) => {
+      const upload = bucket.openUploadStream(fname, {
+        contentType: 'application/xml',
+        metadata: { projectId: pid, filename: fname, ...(meta || {}) },
+      });
+      fs.createReadStream(filePath)
+        .on('error', reject)
+        .pipe(upload)
+        .on('finish', resolve)
+        .on('error', reject);
+    });
+
+    await db.collection('builds_meta').replaceOne(
+      { _id: `${pid}::${fname}` },
+      { _id: `${pid}::${fname}`, projectId: pid, filename: fname, ...(meta || {}) },
+      { upsert: true }
+    );
+  });
+}
+
 async function deleteBuildFile(projectId, filename) {
   const pid = String(projectId);
   const fname = String(filename);
@@ -398,6 +429,7 @@ module.exports = {
   clearProjectObjects,
   saveAssets,
   saveBuildFile,
+  saveBuildFileFromPath,
   deleteBuildFile,
   hydrateFromMongo,
   syncAllLocalToMongo,

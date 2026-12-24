@@ -482,6 +482,29 @@ function saveBuildFile(projectId, outputFilename, xmlContent) {
   return meta;
 }
 
+function prepareBuildFileTarget(projectId, outputFilename) {
+  const { buildsDir, safeId } = ensureProjectStructure(projectId);
+  const safeName = sanitizeFilename(outputFilename || `${safeId}.rbxlx`, '.rbxlx');
+  const filePath = resolveSafePath(buildsDir, safeName);
+  return { projectId: safeId, filename: safeName, filePath };
+}
+
+function registerBuildFileFromPath(projectId, filename, filePath, sizeBytes, sha256) {
+  const meta = {
+    filename,
+    filePath,
+    sizeBytes,
+    sha256,
+    createdAt: new Date().toISOString(),
+  };
+  void mongoSync.saveBuildFileFromPath(projectId, filename, filePath, {
+    sizeBytes: meta.sizeBytes,
+    sha256: meta.sha256,
+    createdAt: meta.createdAt,
+  });
+  return meta;
+}
+
 function getBuildFilePath(projectId, filename) {
   const { buildsDir, safeId } = ensureProjectStructure(projectId);
   const baseName = path.basename(String(filename || ''));
@@ -539,6 +562,8 @@ module.exports = {
   addAssetsBulk,
   deleteAsset,
   saveBuildFile,
+  prepareBuildFileTarget,
+  registerBuildFileFromPath,
   getBuildFilePath,
   deleteBuildFile,
   mongoSync,

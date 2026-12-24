@@ -401,6 +401,14 @@ function parseNumberSequence(raw) {
           envelope: num(kp[2], 0),
         };
       }
+      if (!kp || typeof kp !== 'object') {
+        const val = num(kp, 0);
+        return {
+          time: idx / Math.max(1, raw.length - 1),
+          value: val,
+          envelope: 0,
+        };
+      }
       return {
         time: num(kp.time ?? kp.Time, idx / Math.max(1, raw.length - 1)),
         value: num(kp.value ?? kp.Value, 0),
@@ -1070,7 +1078,13 @@ function serializeProperty(propName, rawValue, className, depth, refResolver) {
   }
 
   // Fallback for unrecognized structured objects -> JSON string
-  return `${pad}<string name="${escapeXml(propName)}">${escapeXml(sanitizeXmlText(JSON.stringify(rawValue)))}</string>`;
+  let jsonText = '';
+  try {
+    jsonText = JSON.stringify(rawValue);
+  } catch {
+    jsonText = String(rawValue);
+  }
+  return `${pad}<string name="${escapeXml(propName)}">${escapeXml(sanitizeXmlText(jsonText))}</string>`;
 }
 
 module.exports = {

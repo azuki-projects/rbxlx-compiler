@@ -71,6 +71,8 @@ async function handleMcpMessage(message, context = {}) {
         }
         try {
           const data = await executeTool(toolName, toolArgs, context);
+          const compact = JSON.stringify(data);
+          const text = compact.length > 65536 ? compact : JSON.stringify(data, null, 2);
           return {
             jsonrpc: '2.0',
             id,
@@ -78,7 +80,7 @@ async function handleMcpMessage(message, context = {}) {
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify(data, null, 2),
+                  text,
                 },
               ],
               structuredContent: data,
@@ -86,6 +88,24 @@ async function handleMcpMessage(message, context = {}) {
             },
           };
         } catch (toolErr) {
+          const errPayload = {
+            error: (toolErr && toolErr.message) || 'Internal tool error.',
+            validation:
+              toolErr && toolErr.validation
+                ? {
+                    ...toolErr.validation,
+                    issues: Array.isArray(toolErr.validation.issues)
+                      ? toolErr.validation.issues.slice(0, 100)
+                      : undefined,
+                    errors: Array.isArray(toolErr.validation.errors)
+                      ? toolErr.validation.errors.slice(0, 50)
+                      : undefined,
+                    warnings: Array.isArray(toolErr.validation.warnings)
+                      ? toolErr.validation.warnings.slice(0, 50)
+                      : undefined,
+                  }
+                : undefined,
+          };
           return {
             jsonrpc: '2.0',
             id,
@@ -93,14 +113,7 @@ async function handleMcpMessage(message, context = {}) {
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify(
-                    {
-                      error: toolErr.message,
-                      validation: toolErr.validation || undefined,
-                    },
-                    null,
-                    2
-                  ),
+                  text: JSON.stringify(errPayload, null, 2),
                 },
               ],
               isError: true,
