@@ -189,7 +189,12 @@ function validatePropertyValue(propName, val, className) {
         }
         break;
       }
-      if (val && typeof val === 'object' && val.type === 'Enum') break;
+      if (val && typeof val === 'object' && (val.type === 'Enum' || val.type === 'token')) {
+        if (val.value !== undefined && typeof val.value === 'number' && !Number.isFinite(val.value)) {
+          return `Invalid non-finite token number for "${propName}".`;
+        }
+        break;
+      }
       return `Expected Enum string or token number for "${propName}".`;
     }
     case 'BrickColor':
@@ -379,14 +384,17 @@ function validateProject(objects) {
 
       const typeErr = validatePropertyValue(propName, val, obj.ClassName);
       if (typeErr) {
+        const isEnumErr = KNOWN_PROPERTY_TYPES[propName] === 'Enum';
         issues.push({
-          severity: 'warning',
+          severity: isEnumErr ? 'error' : 'warning',
           category: 'invalid_property_type',
           objectId: obj.id,
           objectName: obj.Name,
           property: propName,
           message: typeErr,
-          suggestion: `Check /mcp-docs for the expected format of "${propName}".`,
+          suggestion: isEnumErr
+            ? `Use a valid Enum.${PROPERTY_ENUM_MAP[propName] || 'Item'} name or integer token value (Roblox XML requires <token>int</token>, not <string>).`
+            : `Check /mcp-docs for the expected format of "${propName}".`,
         });
       }
     }

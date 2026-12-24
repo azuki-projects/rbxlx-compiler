@@ -316,10 +316,10 @@ function parseCFrame(raw, fallbackOrientation) {
 }
 
 function resolveEnumToken(propName, value) {
-  if (value && typeof value === 'object' && value.type === 'Enum') {
+  if (value && typeof value === 'object' && (value.type === 'Enum' || value.type === 'token')) {
     const enumType = value.enumType || PROPERTY_ENUM_MAP[propName];
     const table = enumType ? ENUMS[enumType] : null;
-    if (typeof value.value === 'number') return value.value;
+    if (typeof value.value === 'number' && Number.isFinite(value.value)) return Math.round(value.value);
     if (table && table[value.value] !== undefined) return table[value.value];
     return resolveEnumToken(propName, value.value);
   }
@@ -714,6 +714,13 @@ function serializeProperty(propName, rawValue, className, depth, refResolver) {
         return `${pad}<NumberRange name="${escapeXml(propName)}">${formatFloat(nr.min)} ${formatFloat(nr.max)} </NumberRange>`;
       }
     }
+    if (t === 'Enum' || t === 'token') {
+      const token = resolveEnumToken(propName, rawValue);
+      if (token !== null) {
+        return `${pad}<token name="${escapeXml(propName)}">${token}</token>`;
+      }
+      return null;
+    }
   }
 
   // Content URL properties (asset references)
@@ -814,12 +821,13 @@ function serializeProperty(propName, rawValue, className, depth, refResolver) {
     return `${pad}<int name="${escapeXml(propName)}">${resolveBrickColorNumber(rawValue)}</int>`;
   }
 
-  // Enum tokens
+  // Enum tokens (never fall through to <string> or <float>, which causes Roblox Studio publishing errors)
   if (PROPERTY_ENUM_MAP[propName]) {
     const token = resolveEnumToken(propName, rawValue);
     if (token !== null) {
       return `${pad}<token name="${escapeXml(propName)}">${token}</token>`;
     }
+    return null;
   }
 
   // CFrame / CoordinateFrame

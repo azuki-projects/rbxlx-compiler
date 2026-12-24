@@ -144,7 +144,7 @@ function getDocsJson(baseUrl = 'http://localhost:3000') {
         ],
       },
       data_types: [
-        { type: 'String', xmlTag: '<string>', example: '"Hello Roblox"', notes: 'Automatically XML-escaped.' },
+        { type: 'String', xmlTag: '<string>', example: '"Hello Roblox"', notes: 'Plain UTF-8 text only (Name, Text, ToolTip, etc.). Automatically XML-escaped. Never use <string> for Enum properties.' },
         { type: 'Boolean', xmlTag: '<bool>', example: true, notes: 'Must be JSON true or false.' },
         { type: 'Number', xmlTag: '<float> / <int> / <double> / <int64>', example: 16.5, notes: 'IntValue uses int64, NumberValue uses double, LayoutOrder/ZIndex/BorderSizePixel use int.' },
         { type: 'Vector3', xmlTag: '<Vector3>', example: [0, 10, 0], alt: { x: 0, y: 10, z: 0 } },
@@ -153,7 +153,7 @@ function getDocsJson(baseUrl = 'http://localhost:3000') {
         { type: 'CFrame', xmlTag: '<CoordinateFrame>', example: [0, 5, 0, 0, 45, 0], alt: { position: [0, 5, 0], orientation: [0, 90, 0] }, notes: 'Accepts [x,y,z], [x,y,z,rx,ry,rz] degrees, 12-number matrix, {position, orientation}, or {position, lookAt}.' },
         { type: 'UDim', xmlTag: '<UDim>', example: [0, 12], alt: { scale: 0, offset: 12 } },
         { type: 'UDim2', xmlTag: '<UDim2>', example: [0.5, -100, 0, 50], alt: { xScale: 0.5, xOffset: -100, yScale: 0, yOffset: 50 } },
-        { type: 'Enum', xmlTag: '<token>', example: 'Concrete', alt: 'Enum.Material.Concrete', notes: `Supported enum tables: ${Object.keys(ENUMS).join(', ')}.` },
+        { type: 'Enum', xmlTag: '<token>', example: 'Concrete', alt: 'Enum.Material.Concrete', notes: `Always serializes as <token name="...">integer</token> (never <string> or text names). Supported enum tables: ${Object.keys(ENUMS).join(', ')}.` },
         { type: 'BrickColor', xmlTag: '<int>', example: 'Bright blue', alt: 23, notes: `${Object.keys(BRICK_COLORS).length} named BrickColors built in.` },
         { type: 'NumberSequence', xmlTag: '<NumberSequence>', example: [[0, 1, 0], [1, 0, 0]], alt: [1, 0] },
         { type: 'ColorSequence', xmlTag: '<ColorSequence>', example: [{ time: 0, color: '#FF5500' }, { time: 1, color: '#FFFF00' }] },

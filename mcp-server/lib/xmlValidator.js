@@ -6,6 +6,8 @@
  * mismatched open/close tags, and non-Roblox root documents before uncompiling.
  */
 
+const { PROPERTY_ENUM_MAP } = require('./constants');
+
 const MAX_NESTING_DEPTH = 512;
 
 const KNOWN_PROP_TAGS = new Set([
@@ -544,13 +546,37 @@ function validateRobloxXml(rawXml) {
     for (const child of node.children) {
       if (child.tag === 'Properties') {
         for (const prop of child.children) {
+          const propName = prop.attrs.name || '';
+          const propPos = getLineCol(rawXml, prop.offset || 0);
           if (!KNOWN_PROP_TAGS.has(prop.tag)) {
             warnings.push({
               severity: 'warning',
               code: 'unknown_property_tag',
-              line: getLineCol(rawXml, prop.offset || 0).line,
-              column: 1,
-              message: `Unrecognized property element <${prop.tag} name="${prop.attrs.name || ''}">; preserved as string fallback.`,
+              line: propPos.line,
+              column: propPos.col,
+              message: `Unrecognized property element <${prop.tag} name="${propName}">; preserved as string fallback.`,
+            });
+          } else if (prop.tag === 'token') {
+            const tokenText = (prop.textParts ? prop.textParts.join('') : prop.text || '').trim();
+            if (!/^-?\d+$/.test(tokenText)) {
+              errors.push({
+                severity: 'error',
+                code: 'invalid_token_value',
+                line: propPos.line,
+                column: propPos.col,
+                message: `<token name="${propName}"> must contain an integer Enum value, found "${tokenText}".`,
+              });
+            }
+          } else if (
+            PROPERTY_ENUM_MAP[propName] &&
+            (prop.tag === 'string' || prop.tag === 'float' || prop.tag === 'double' || prop.tag === 'int' || prop.tag === 'int64')
+          ) {
+            errors.push({
+              severity: 'error',
+              code: 'enum_wrong_xml_tag',
+              line: propPos.line,
+              column: propPos.col,
+              message: `Enum property "${propName}" (Enum.${PROPERTY_ENUM_MAP[propName]}) must use <token name="${propName}">integer</token>, not <${prop.tag}>.`,
             });
           }
         }

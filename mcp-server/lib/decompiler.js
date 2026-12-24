@@ -233,11 +233,12 @@ function decodePropertyNode(propNode, className) {
 
     case 'token': {
       const n = parseInt(text, 10);
+      const safeInt = Number.isFinite(n) ? n : 0;
       const enumType = PROPERTY_ENUM_MAP[name];
-      if (enumType && REVERSE_ENUMS[enumType] && REVERSE_ENUMS[enumType][n] !== undefined) {
-        return { name, value: REVERSE_ENUMS[enumType][n] };
+      if (enumType && REVERSE_ENUMS[enumType] && REVERSE_ENUMS[enumType][safeInt] !== undefined) {
+        return { name, value: REVERSE_ENUMS[enumType][safeInt] };
       }
-      return { name, value: Number.isFinite(n) ? n : 0 };
+      return { name, value: { type: 'token', value: safeInt } };
     }
 
     case 'Vector3':
