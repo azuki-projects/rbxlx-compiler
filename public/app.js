@@ -570,7 +570,10 @@
         <p id="imp-err" class="state-err hidden" style="font-size:12px;"></p>
 
         <div class="modal-actions" style="justify-content:space-between;">
-          <button type="button" class="btn btn-secondary" id="imp-validate-btn">Validate XML</button>
+          <div class="actions-inline">
+            <button type="button" class="btn btn-secondary" id="imp-validate-btn">Validate XML</button>
+            <button type="button" class="btn btn-secondary hidden" id="imp-fix-tokens-btn">Convert string → token</button>
+          </div>
           <div class="actions-inline">
             <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
             <button type="button" class="btn btn-primary" id="imp-submit-btn" disabled>Uncompile &amp; Import</button>
@@ -597,6 +600,7 @@
     const valContainer = document.getElementById('imp-val-container');
     const errEl = document.getElementById('imp-err');
     const valBtn = document.getElementById('imp-validate-btn');
+    const fixTokensBtn = document.getElementById('imp-fix-tokens-btn');
     const submitBtn = document.getElementById('imp-submit-btn');
 
     closeBtn.onclick = closeModal;
@@ -606,6 +610,7 @@
       lastValidation = null;
       validatedXmlSnapshot = '';
       submitBtn.disabled = true;
+      fixTokensBtn.classList.add('hidden');
       valContainer.innerHTML = '';
       errEl.classList.add('hidden');
     }
@@ -688,11 +693,16 @@
         lastValidation = report;
         validatedXmlSnapshot = xml;
         valContainer.innerHTML = renderXmlValidationHtml(report);
+        const hasFixableEnumIssue =
+          Array.isArray(report.errors) &&
+          report.errors.some((e) => e.code === 'enum_wrong_xml_tag' || e.code === 'invalid_token_value');
+        fixTokensBtn.classList.toggle('hidden', !hasFixableEnumIssue);
         submitBtn.disabled = !report.valid;
       } catch (err) {
         errEl.textContent = err.message;
         errEl.classList.remove('hidden');
         valContainer.innerHTML = '';
+        fixTokensBtn.classList.add('hidden');
         submitBtn.disabled = true;
       } finally {
         valBtn.disabled = false;
@@ -701,6 +711,41 @@
     }
 
     valBtn.onclick = runValidate;
+
+    fixTokensBtn.onclick = async () => {
+      const xml = xmlInput.value;
+      if (!xml.trim()) return;
+      fixTokensBtn.disabled = true;
+      fixTokensBtn.textContent = 'Converting...';
+      errEl.classList.add('hidden');
+      try {
+        const res = await apiRequest('/api/fix-xml-tokens', {
+          method: 'POST',
+          body: JSON.stringify({ xml_content: xml }),
+        });
+        xmlInput.value = res.xml_content;
+        lastValidation = res.validation;
+        validatedXmlSnapshot = res.xml_content;
+        valContainer.innerHTML = renderXmlValidationHtml(res.validation);
+        const stillFixable =
+          res.validation &&
+          Array.isArray(res.validation.errors) &&
+          res.validation.errors.some((e) => e.code === 'enum_wrong_xml_tag' || e.code === 'invalid_token_value');
+        fixTokensBtn.classList.toggle('hidden', !stillFixable);
+        submitBtn.disabled = !(res.validation && res.validation.valid);
+        if (res.fixedCount > 0) {
+          notify(`Converted ${res.fixedCount} Enum property tag(s) to <token>.`, 'success');
+        } else {
+          notify('No auto-convertible Enum tags found.', 'error');
+        }
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      } finally {
+        fixTokensBtn.disabled = false;
+        fixTokensBtn.textContent = 'Convert string → token';
+      }
+    };
 
     submitBtn.onclick = async () => {
       if (!lastValidation || !lastValidation.valid || xmlInput.value !== validatedXmlSnapshot) {
@@ -1843,10 +1888,12 @@
       project_status: { project_id: pid },
       project_tree: { project_id: pid },
       project_validate: { project_id: pid },
-      project_validate_xml: { xml_content: '<roblox version="4"><Item class="Workspace" referent="RBX1"><Properties><string name="Name">Workspace</string></Properties></Item></roblox>' },
+      project_validate_xml: { xml_content: '<roblox version="4"><Item class="StarterGui" referent="RBX1"><Properties><string name="Name">StarterGui</string><token name="ScreenOrientation">2</token></Properties></Item></roblox>' },
+      project_fix_xml_tokens: { xml_content: '<roblox version="4"><Item class="StarterGui" referent="RBX1"><Properties><string name="Name">StarterGui</string><string name="ScreenOrientation">LandscapeSensor</string></Properties></Item></roblox>' },
       project_import_xml: {
         project_name: 'Imported Place',
         source_filename: 'place.rbxlx',
+        auto_fix_tokens: false,
         xml_content: '<roblox version="4"><Item class="Part" referent="RBX1"><Properties><string name="Name">ImportedPart</string><bool name="Anchored">true</bool></Properties></Item></roblox>',
       },
       project_compile: { project_id: pid, output_filename: `${pid}.rbxlx` },

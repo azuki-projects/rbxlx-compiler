@@ -16,6 +16,7 @@ const {
   extractRefTarget,
 } = require('./typeSerializers');
 const { buildLookupIndex, resolveObjectRef, validateProject } = require('./validator');
+const { validateRobloxXml } = require('./xmlValidator');
 
 /**
  * Builds a complete hierarchical tree structure from flat project objects,
@@ -269,7 +270,7 @@ function previewObjectXml(obj, allObjects = []) {
  * Compiles all project objects into a complete, genuine Roblox Studio .rbxlx XML v4 document.
  */
 function compileProjectToRbxlx(projectMeta, objects, options = {}) {
-  const strict = Boolean(options.strict);
+  const strict = options.strict !== false;
   const validation = validateProject(objects);
 
   // Check for fatal circular parent errors or strict mode errors
@@ -365,12 +366,30 @@ function compileProjectToRbxlx(projectMeta, objects, options = {}) {
 
   const xml = lines.join('\n') + '\n';
 
+  // Strict self-check on generated .rbxlx XML (ensures valid tags and <token> integers)
+  const xmlCheck = validateRobloxXml(xml);
+  if (strict && !xmlCheck.valid) {
+    const err = new Error(
+      `Compiled XML failed strict verification: ${xmlCheck.errors[0] ? xmlCheck.errors[0].message : 'Invalid XML output.'}`
+    );
+    err.validation = xmlCheck;
+    err.statusCode = 422;
+    throw err;
+  }
+
   return {
     xml,
     totalItems,
     objectCount: objects.length,
     orphanCount: tree.orphans.length,
     validation,
+    xmlValidation: {
+      valid: xmlCheck.valid,
+      errorCount: xmlCheck.errorCount,
+      warningCount: xmlCheck.warningCount,
+      errors: xmlCheck.errors,
+      warnings: xmlCheck.warnings,
+    },
   };
 }
 

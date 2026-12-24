@@ -4,7 +4,7 @@ const storage = require('./storage');
 const { normalizeObject, flattenObjectWithChildren } = require('./parser');
 const { validateProject } = require('./validator');
 const { buildProjectTree, compileProjectToRbxlx, previewObjectXml } = require('./compiler');
-const { validateRobloxXml } = require('./xmlValidator');
+const { validateRobloxXml, fixEnumTagsToTokens } = require('./xmlValidator');
 const { decompileRbxlxToObjects } = require('./decompiler');
 const { ASSET_TYPES } = require('./constants');
 
@@ -122,6 +122,18 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: 'project_fix_xml_tokens',
+    description:
+      'Converts known Roblox Enum properties accidentally written as <string>, <int>, <float>, <double>, or non-integer <token> into valid <token name="...">integer</token> XML elements, then re-validates strictly.',
+    inputSchema: {
+      type: 'object',
+      required: ['xml_content'],
+      properties: {
+        xml_content: { type: 'string', description: 'Raw UTF-8 .rbxlx or .xml content.' },
+      },
+    },
+  },
+  {
     name: 'project_import_xml',
     description:
       'Validates and uncompiles (decompiles) an uploaded .rbxlx or .xml Roblox place file into editable structured project objects. Creates a new project by default, or merges into merge_into_project_id when supplied.',
@@ -135,6 +147,7 @@ const TOOL_DEFINITIONS = [
         description: { type: 'string', description: 'Optional description.' },
         merge_into_project_id: { type: 'string', description: 'If provided, uncompiled objects are added into this existing project instead of creating a new one.' },
         source_filename: { type: 'string', description: 'Original uploaded filename (used as default project name).' },
+        auto_fix_tokens: { type: 'boolean', description: 'Optional. If true, converts known Enum <string>/non-integer tags to valid <token> integers before strict validation.' },
       },
     },
   },
@@ -419,10 +432,37 @@ async function executeTool(toolName, args = {}, context = {}) {
       };
     }
 
-    case 'project_import_xml': {
+    case 'project_fix_xml_tokens': {
       const xml = args.xml_content;
       if (typeof xml !== 'string' || !xml.trim()) {
         throw new Error('xml_content string is required.');
+      }
+      const fixed = fixEnumTagsToTokens(xml);
+      const validation = validateRobloxXml(fixed.xml);
+      return {
+        xml_content: fixed.xml,
+        fixedCount: fixed.fixedCount,
+        changes: fixed.changes,
+        unresolved: fixed.unresolved,
+        validation: {
+          valid: validation.valid,
+          errorCount: validation.errorCount,
+          warningCount: validation.warningCount,
+          errors: validation.errors,
+          warnings: validation.warnings,
+          stats: validation.stats,
+        },
+      };
+    }
+
+    case 'project_import_xml': {
+      let xml = args.xml_content;
+      if (typeof xml !== 'string' || !xml.trim()) {
+        throw new Error('xml_content string is required.');
+      }
+
+      if (args.auto_fix_tokens) {
+        xml = fixEnumTagsToTokens(xml).xml;
       }
 
       // Strictly validate and uncompile BEFORE creating or modifying any project
@@ -634,7 +674,7 @@ async function executeTool(toolName, args = {}, context = {}) {
       const project = storage.getProject(args.project_id);
       const objects = storage.listObjects(args.project_id);
       const compiled = compileProjectToRbxlx(project, objects, {
-        strict: Boolean(args.strict),
+        strict: args.strict !== false,
       });
 
       const defaultName = `${project.id}-${Date.now()}.rbxlx`;

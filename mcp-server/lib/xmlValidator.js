@@ -6,7 +6,7 @@
  * mismatched open/close tags, and non-Roblox root documents before uncompiling.
  */
 
-const { PROPERTY_ENUM_MAP } = require('./constants');
+const { ENUMS, PROPERTY_ENUM_MAP } = require('./constants');
 
 const MAX_NESTING_DEPTH = 512;
 
@@ -564,8 +564,25 @@ function validateRobloxXml(rawXml) {
                 code: 'invalid_token_value',
                 line: propPos.line,
                 column: propPos.col,
+                property: propName,
                 message: `<token name="${propName}"> must contain an integer Enum value, found "${tokenText}".`,
               });
+            } else {
+              const enumType = PROPERTY_ENUM_MAP[propName];
+              const numVal = parseInt(tokenText, 10);
+              if (enumType && ENUMS[enumType]) {
+                const validNums = Object.values(ENUMS[enumType]);
+                if (!validNums.includes(numVal)) {
+                  warnings.push({
+                    severity: 'warning',
+                    code: 'unknown_enum_token_value',
+                    line: propPos.line,
+                    column: propPos.col,
+                    property: propName,
+                    message: `<token name="${propName}">${numVal}</token> is not a known Enum.${enumType} integer value.`,
+                  });
+                }
+              }
             }
           } else if (
             PROPERTY_ENUM_MAP[propName] &&
@@ -576,6 +593,7 @@ function validateRobloxXml(rawXml) {
               code: 'enum_wrong_xml_tag',
               line: propPos.line,
               column: propPos.col,
+              property: propName,
               message: `Enum property "${propName}" (Enum.${PROPERTY_ENUM_MAP[propName]}) must use <token name="${propName}">integer</token>, not <${prop.tag}>.`,
             });
           }
@@ -623,8 +641,83 @@ function validateRobloxXml(rawXml) {
   };
 }
 
+function resolveEnumIntegerForFix(propName, rawValue) {
+  const cleaned = decodeXmlEntities(String(rawValue || '')).trim();
+  if (/^-?\d+$/.test(cleaned)) {
+    return parseInt(cleaned, 10);
+  }
+  const fullMatch = cleaned.match(/^Enum\.([^.]+)\.(.+)$/);
+  if (fullMatch) {
+    const [, enumType, itemName] = fullMatch;
+    const table = ENUMS[enumType];
+    if (table) {
+      if (table[itemName] !== undefined) return table[itemName];
+      const ci = Object.keys(table).find((k) => k.toLowerCase() === itemName.toLowerCase());
+      if (ci) return table[ci];
+    }
+  }
+  const enumType = PROPERTY_ENUM_MAP[propName];
+  if (enumType && ENUMS[enumType]) {
+    const table = ENUMS[enumType];
+    if (table[cleaned] !== undefined) return table[cleaned];
+    const ci = Object.keys(table).find((k) => k.toLowerCase() === cleaned.toLowerCase());
+    if (ci) return table[ci];
+  }
+  return null;
+}
+
+/**
+ * Safely converts known Enum properties mistakenly serialized as <string>, <int>, <int64>,
+ * <float>, <double>, or non-integer <token> into valid <token name="...">integer</token>.
+ * Leaves plain <string> properties (Name, Text, etc.) and CDATA sections untouched.
+ */
+function fixEnumTagsToTokens(rawXml) {
+  if (typeof rawXml !== 'string') {
+    return { xml: rawXml, fixedCount: 0, changes: [], unresolved: [] };
+  }
+  const changes = [];
+  const unresolved = [];
+
+  // Process only inside <Properties>...</Properties> and skip CDATA blocks
+  const xml = rawXml.replace(/(<Properties\b[^>]*>)([\s\S]*?)(<\/Properties>)/g, (_full, open, body, close) => {
+    const updatedBody = body.replace(
+      /<(string|token|int|int64|float|double)\s+name="([^"]+)">([\s\S]*?)<\/\1>/g,
+      (match, tag, propName, inner) => {
+        if (!PROPERTY_ENUM_MAP[propName]) return match;
+        if (inner.includes('<![CDATA[')) return match;
+        const trimmed = inner.trim();
+        if (tag === 'token' && /^-?\d+$/.test(trimmed)) {
+          return match; // Already valid integer <token>
+        }
+        const resolved = resolveEnumIntegerForFix(propName, trimmed);
+        if (resolved === null) {
+          unresolved.push({ property: propName, tag, value: trimmed });
+          return match;
+        }
+        changes.push({
+          property: propName,
+          fromTag: tag,
+          fromValue: trimmed,
+          toToken: resolved,
+          enumType: PROPERTY_ENUM_MAP[propName],
+        });
+        return `<token name="${propName}">${resolved}</token>`;
+      }
+    );
+    return `${open}${updatedBody}${close}`;
+  });
+
+  return {
+    xml,
+    fixedCount: changes.length,
+    changes,
+    unresolved,
+  };
+}
+
 module.exports = {
   decodeXmlEntities,
   parseStrictXml,
   validateRobloxXml,
+  fixEnumTagsToTokens,
 };

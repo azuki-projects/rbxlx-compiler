@@ -220,6 +220,20 @@ async function startServer() {
     }
   });
 
+  app.post('/api/fix-xml-tokens', async (req, res) => {
+    try {
+      const xml = extractXmlBody(req);
+      const result = await tools.executeTool(
+        'project_fix_xml_tokens',
+        { xml_content: xml },
+        { baseUrl: getRequestBaseUrl(req) }
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
   app.post('/api/projects/import-xml', async (req, res) => {
     try {
       const xml = extractXmlBody(req);
@@ -232,6 +246,7 @@ async function startServer() {
           project_id: meta.project_id || meta.id || req.query.project_id,
           description: meta.description || req.query.description,
           source_filename: meta.source_filename || meta.filename || req.query.filename,
+          auto_fix_tokens: Boolean(meta.auto_fix_tokens),
         },
         { baseUrl: getRequestBaseUrl(req) }
       );
@@ -251,6 +266,7 @@ async function startServer() {
           xml_content: xml,
           merge_into_project_id: req.params.id,
           source_filename: meta.source_filename || meta.filename || req.query.filename,
+          auto_fix_tokens: Boolean(meta.auto_fix_tokens),
         },
         { baseUrl: getRequestBaseUrl(req) }
       );
@@ -536,7 +552,7 @@ async function startServer() {
         {
           project_id: req.params.id,
           output_filename: req.body && req.body.output_filename,
-          strict: Boolean(req.body && req.body.strict),
+          strict: !(req.body && req.body.strict === false),
         },
         { baseUrl: getRequestBaseUrl(req) }
       );
