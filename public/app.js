@@ -126,7 +126,11 @@
     rpcArgs: '',
     rpcOutput: '',
     confirmDeleteProjectId: null,
+    confirmDeleteAllProjects: false,
     confirmDeleteObject: false,
+    confirmClearObjects: false,
+    confirmDeleteBuild: null,
+    storageStatus: null,
     toastTimer: null,
   };
 
@@ -214,6 +218,7 @@
     try {
       const data = await apiRequest('/api/projects');
       state.projects = data.projects || [];
+      if (data.storage) state.storageStatus = data.storage;
       if (!state.activeProjectId || !state.projects.some((p) => p.id === state.activeProjectId)) {
         state.activeProjectId = state.projects[0] ? state.projects[0].id : null;
       }
@@ -404,6 +409,349 @@
     };
   }
 
+  function openEditProjectModal(project) {
+    if (!project) return;
+    openModal(`
+      <div class="modal-head">
+        <h2>Edit Project</h2>
+        <button type="button" class="btn btn-ghost btn-xs" id="modal-close">Close</button>
+      </div>
+      <form id="edit-project-form" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="field">
+          <label>Project ID</label>
+          <input class="input input-canvas mono" value="${esc(project.id)}" disabled />
+        </div>
+        <div class="field">
+          <label for="ep-name">Project Name</label>
+          <input id="ep-name" class="input input-canvas" required value="${esc(project.name)}" />
+        </div>
+        <div class="field">
+          <label for="ep-desc">Description</label>
+          <textarea id="ep-desc" class="textarea input-canvas" rows="3">${esc(project.description || '')}</textarea>
+        </div>
+        <p id="ep-err" class="state-err hidden" style="font-size:12px;"></p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Changes</button>
+        </div>
+      </form>
+    `);
+    document.getElementById('modal-close').onclick = closeModal;
+    document.getElementById('modal-cancel').onclick = closeModal;
+    document.getElementById('edit-project-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById('ep-err');
+      errEl.classList.add('hidden');
+      try {
+        await apiRequest(`/api/projects/${encodeURIComponent(project.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            project_name: document.getElementById('ep-name').value.trim(),
+            description: document.getElementById('ep-desc').value.trim(),
+          }),
+        });
+        await loadProjects();
+        await loadActiveProject();
+        closeModal();
+        notify('Project updated.', 'success');
+        render();
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
+    };
+  }
+
+  function renderXmlValidationHtml(report) {
+    if (!report) return '';
+    const stats = report.stats || {};
+    const errors = Array.isArray(report.errors) ? report.errors : [];
+    const warnings = Array.isArray(report.warnings) ? report.warnings : [];
+    const clsEntries = stats.classBreakdown ? Object.entries(stats.classBreakdown).slice(0, 8) : [];
+    const clsSummary = clsEntries.map(([k, v]) => `${esc(k)}: ${Number(v)}`).join(' · ');
+    const servicesText = Array.isArray(stats.services) && stats.services.length
+      ? stats.services.map((s) => esc(s)).join(', ')
+      : 'None';
+
+    return `
+      <div class="xml-val-box ${report.valid ? 'ok' : 'err'}">
+        <div class="xml-val-head">
+          <span class="${report.valid ? 'state-ok' : 'state-err'}">
+            ${report.valid ? 'XML Validated — Ready to Uncompile' : `XML Validation Failed (${errors.length} ${errors.length === 1 ? 'error' : 'errors'})`}
+          </span>
+          ${warnings.length > 0 ? `<span class="state-warn tabular" style="font-weight:500;font-size:12px;">${warnings.length} ${warnings.length === 1 ? 'warning' : 'warnings'}</span>` : ''}
+        </div>
+        <div class="xml-val-stats">
+          <span>Items: <strong>${Number(stats.itemCount || 0)}</strong></span>
+          <span>Scripts: <strong>${Number(stats.scriptCount || 0)}</strong></span>
+          <span>Referents: <strong>${Number(stats.referentCount || 0)}</strong></span>
+          <span>Services: <strong>${servicesText}</strong></span>
+        </div>
+        ${clsSummary ? `<div class="subtle mono" style="font-size:11px;margin-bottom:6px;">${clsSummary}</div>` : ''}
+        ${
+          errors.length > 0
+            ? `<ul class="xml-val-list">${errors
+                .map((e) => {
+                  const loc = e.line ? `L${Number(e.line)}${e.column ? `:${Number(e.column)}` : ''} ` : '';
+                  return `<li class="is-err">${esc(loc)}${esc(e.code ? `[${e.code}] ` : '')}${esc(e.message || String(e))}</li>`;
+                })
+                .join('')}</ul>`
+            : ''
+        }
+        ${
+          warnings.length > 0
+            ? `<ul class="xml-val-list">${warnings
+                .map((w) => {
+                  const loc = w.line ? `L${Number(w.line)}${w.column ? `:${Number(w.column)}` : ''} ` : '';
+                  return `<li class="is-warn">${esc(loc)}${esc(w.code ? `[${w.code}] ` : '')}${esc(w.message || String(w))}</li>`;
+                })
+                .join('')}</ul>`
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  function openImportXmlModal() {
+    let mode = 'new';
+    let sourceFilename = '';
+    let lastValidation = null;
+    let validatedXmlSnapshot = '';
+
+    const projectOptions = state.projects
+      .map(
+        (p) => `<option value="${esc(p.id)}"${p.id === state.activeProjectId ? ' selected' : ''}>${esc(p.name)} (${esc(p.id)})</option>`
+      )
+      .join('');
+
+    openModal(
+      `
+      <div class="modal-head">
+        <h2>Import .rbxlx / .xml</h2>
+        <button type="button" class="btn btn-ghost btn-xs" id="modal-close">Close</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div class="mode-switch" role="tablist">
+            <button type="button" id="imp-mode-new" class="active">New Project</button>
+            <button type="button" id="imp-mode-merge"${state.projects.length === 0 ? ' disabled' : ''}>Merge into Existing</button>
+          </div>
+          <span class="subtle" style="font-size:12px;">Validated strictly before uncompiling.</span>
+        </div>
+
+        <div id="imp-dropzone" class="dropzone" tabindex="0">
+          <div class="dropzone-title" id="imp-drop-label">Drop a .rbxlx or .xml file here, or click to browse</div>
+          <div class="dropzone-sub">Binary .rbxl and DOCTYPE/ENTITY declarations are rejected.</div>
+          <input id="imp-file" type="file" accept=".rbxlx,.xml,application/xml,text/xml" class="hidden" />
+        </div>
+
+        <div id="imp-new-fields" class="field-row">
+          <div class="field">
+            <label for="imp-name">Project Name</label>
+            <input id="imp-name" class="input input-canvas" placeholder="Imported Roblox Place" />
+          </div>
+          <div class="field">
+            <label for="imp-id">Project ID (optional)</label>
+            <input id="imp-id" class="input input-canvas mono" placeholder="imported-place" />
+          </div>
+        </div>
+
+        <div id="imp-merge-fields" class="field hidden">
+          <label for="imp-target">Target Project</label>
+          <select id="imp-target" class="select input-canvas">${projectOptions}</select>
+        </div>
+
+        <div class="field">
+          <label for="imp-xml">Raw XML Content</label>
+          <textarea id="imp-xml" class="textarea input-canvas mono" rows="7" spellcheck="false" placeholder="<roblox version=&quot;4&quot;>...</roblox>"></textarea>
+        </div>
+
+        <div id="imp-val-container"></div>
+        <p id="imp-err" class="state-err hidden" style="font-size:12px;"></p>
+
+        <div class="modal-actions" style="justify-content:space-between;">
+          <button type="button" class="btn btn-secondary" id="imp-validate-btn">Validate XML</button>
+          <div class="actions-inline">
+            <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="imp-submit-btn" disabled>Uncompile &amp; Import</button>
+          </div>
+        </div>
+      </div>
+    `,
+      true
+    );
+
+    const closeBtn = document.getElementById('modal-close');
+    const cancelBtn = document.getElementById('modal-cancel');
+    const modeNewBtn = document.getElementById('imp-mode-new');
+    const modeMergeBtn = document.getElementById('imp-mode-merge');
+    const newFields = document.getElementById('imp-new-fields');
+    const mergeFields = document.getElementById('imp-merge-fields');
+    const dropzone = document.getElementById('imp-dropzone');
+    const fileInput = document.getElementById('imp-file');
+    const dropLabel = document.getElementById('imp-drop-label');
+    const nameInput = document.getElementById('imp-name');
+    const idInput = document.getElementById('imp-id');
+    const targetSelect = document.getElementById('imp-target');
+    const xmlInput = document.getElementById('imp-xml');
+    const valContainer = document.getElementById('imp-val-container');
+    const errEl = document.getElementById('imp-err');
+    const valBtn = document.getElementById('imp-validate-btn');
+    const submitBtn = document.getElementById('imp-submit-btn');
+
+    closeBtn.onclick = closeModal;
+    cancelBtn.onclick = closeModal;
+
+    function resetValidation() {
+      lastValidation = null;
+      validatedXmlSnapshot = '';
+      submitBtn.disabled = true;
+      valContainer.innerHTML = '';
+      errEl.classList.add('hidden');
+    }
+
+    function setMode(next) {
+      mode = next;
+      modeNewBtn.classList.toggle('active', mode === 'new');
+      modeMergeBtn.classList.toggle('active', mode === 'merge');
+      newFields.classList.toggle('hidden', mode !== 'new');
+      mergeFields.classList.toggle('hidden', mode !== 'merge');
+    }
+
+    modeNewBtn.onclick = () => setMode('new');
+    modeMergeBtn.onclick = () => {
+      if (state.projects.length > 0) setMode('merge');
+    };
+
+    function handleFile(file) {
+      if (!file) return;
+      sourceFilename = file.name || 'upload.rbxlx';
+      dropLabel.textContent = `${sourceFilename} (${formatBytes(file.size)})`;
+      if (!nameInput.value.trim()) {
+        nameInput.value = sourceFilename.replace(/\.(rbxlx|xml)$/i, '');
+      }
+      resetValidation();
+      const reader = new FileReader();
+      reader.onload = () => {
+        xmlInput.value = String(reader.result || '');
+        runValidate();
+      };
+      reader.onerror = () => {
+        errEl.textContent = 'Failed to read selected file.';
+        errEl.classList.remove('hidden');
+      };
+      reader.readAsText(file);
+    }
+
+    dropzone.onclick = () => fileInput.click();
+    dropzone.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        fileInput.click();
+      }
+    };
+    dropzone.ondragover = (e) => {
+      e.preventDefault();
+      dropzone.classList.add('dragover');
+    };
+    dropzone.ondragleave = () => dropzone.classList.remove('dragover');
+    dropzone.ondrop = (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+        handleFile(e.dataTransfer.files[0]);
+      }
+    };
+    fileInput.onchange = () => {
+      if (fileInput.files && fileInput.files[0]) handleFile(fileInput.files[0]);
+    };
+    xmlInput.oninput = () => {
+      if (xmlInput.value !== validatedXmlSnapshot) resetValidation();
+    };
+
+    async function runValidate() {
+      const xml = xmlInput.value;
+      errEl.classList.add('hidden');
+      if (!xml.trim()) {
+        errEl.textContent = 'Upload a .rbxlx/.xml file or paste XML content first.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      valBtn.disabled = true;
+      valBtn.textContent = 'Validating...';
+      submitBtn.disabled = true;
+      try {
+        const report = await apiRequest('/api/validate-xml', {
+          method: 'POST',
+          body: JSON.stringify({ xml_content: xml }),
+        });
+        lastValidation = report;
+        validatedXmlSnapshot = xml;
+        valContainer.innerHTML = renderXmlValidationHtml(report);
+        submitBtn.disabled = !report.valid;
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+        valContainer.innerHTML = '';
+        submitBtn.disabled = true;
+      } finally {
+        valBtn.disabled = false;
+        valBtn.textContent = 'Validate XML';
+      }
+    }
+
+    valBtn.onclick = runValidate;
+
+    submitBtn.onclick = async () => {
+      if (!lastValidation || !lastValidation.valid || xmlInput.value !== validatedXmlSnapshot) {
+        errEl.textContent = 'Validate the XML successfully before uncompiling.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Uncompiling...';
+      errEl.classList.add('hidden');
+      try {
+        let res;
+        if (mode === 'merge') {
+          const targetId = targetSelect.value;
+          res = await apiRequest(`/api/projects/${encodeURIComponent(targetId)}/import-xml`, {
+            method: 'POST',
+            body: JSON.stringify({
+              xml_content: xmlInput.value,
+              source_filename: sourceFilename || undefined,
+            }),
+          });
+        } else {
+          res = await apiRequest('/api/projects/import-xml', {
+            method: 'POST',
+            body: JSON.stringify({
+              xml_content: xmlInput.value,
+              project_name: nameInput.value.trim() || undefined,
+              project_id: idInput.value.trim() || undefined,
+              source_filename: sourceFilename || undefined,
+            }),
+          });
+        }
+        await loadProjects();
+        if (res.project && res.project.id) state.activeProjectId = res.project.id;
+        await loadActiveProject();
+        closeModal();
+        notify(
+          `Uncompiled ${res.importedObjectCount} object(s) into "${res.project ? res.project.name : state.activeProjectId}".`,
+          'success'
+        );
+        state.tab = 'explorer';
+        render();
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Uncompile & Import';
+      }
+    };
+  }
+
   function openNewObjectModal() {
     if (!state.activeProjectId) return;
     const activeObj = state.objects.find((o) => o.id === state.selectedObjectId);
@@ -538,6 +886,8 @@
                 <button type="button" class="btn btn-secondary btn-xs proj-open" data-id="${esc(p.id)}">Open</button>
                 <button type="button" class="btn btn-secondary btn-xs proj-compile" data-id="${esc(p.id)}">Compile</button>
                 ${dlBtn}
+                <button type="button" class="btn btn-ghost btn-xs proj-edit" data-id="${esc(p.id)}">Edit</button>
+                <button type="button" class="btn btn-ghost btn-xs proj-dup" data-id="${esc(p.id)}">Duplicate</button>
                 ${delBtn}
               </div>
             </td>
@@ -546,14 +896,44 @@
       })
       .join('');
 
+    const st = state.storageStatus;
+    const isMongo = Boolean(st && st.backend === 'mongodb');
+    const storageText = isMongo
+      ? `Storage: <strong>MongoDB</strong>${st.host ? ` <span class="mono subtle">(${esc(st.host)})</span>` : ''}${st.database ? ` · <span class="mono subtle">${esc(st.database)}</span>` : ''}`
+      : st && st.configured && !st.connected
+        ? `Storage: <strong>Local filesystem</strong> <span class="state-warn">(MongoDB configured via DB env var, currently unreachable)</span>`
+        : `Storage: <strong>Local filesystem</strong> <span class="subtle">(set DB env var for MongoDB saving)</span>`;
+    const syncBtn =
+      st && st.configured && st.connected
+        ? `<button type="button" class="btn btn-secondary btn-xs" id="sync-mongo-btn">Sync to MongoDB</button>`
+        : '';
+
+    const deleteAllBtn =
+      state.projects.length > 0
+        ? state.confirmDeleteAllProjects
+          ? `<div class="actions-inline">
+               <button type="button" class="btn btn-danger btn-xs" id="del-all-confirm">Confirm Delete All (${state.projects.length})</button>
+               <button type="button" class="btn btn-ghost btn-xs" id="del-all-cancel">Cancel</button>
+             </div>`
+          : `<button type="button" class="btn btn-ghost btn-xs danger-text" id="del-all-start">Delete All Projects</button>`
+        : '';
+
     main.innerHTML = `
       <div class="container">
         <div class="page-header">
           <div>
             <h1>Projects</h1>
-            <p class="page-subtitle">Isolated Roblox Studio workspaces compiled to genuine .rbxlx XML v4 place files via pure CommonJS Node.js.</p>
+            <p class="page-subtitle">Isolated Roblox Studio workspaces compiled to and uncompiled from genuine .rbxlx XML v4 place files.</p>
           </div>
-          <button type="button" class="btn btn-primary" id="new-project-btn">New Project</button>
+          <div class="header-actions">
+            <button type="button" class="btn btn-secondary" id="import-xml-btn">Import .rbxlx / .xml</button>
+            <button type="button" class="btn btn-primary" id="new-project-btn">New Project</button>
+          </div>
+        </div>
+
+        <div class="storage-bar">
+          <div class="storage-detail">${storageText}</div>
+          <div class="actions-inline">${syncBtn}</div>
         </div>
 
         <div class="kpi-strip">
@@ -563,9 +943,12 @@
           <div class="kpi-cell"><div class="kpi-label">Compiled Places</div><div class="kpi-value">${compiledCount}</div></div>
         </div>
 
-        <div class="toolbar-row">
-          <input id="proj-search" class="input input-search" placeholder="Filter projects by name or ID..." value="${esc(state.projectSearch)}" />
-          <span class="subtle tabular" style="font-size:12px;">${filtered.length} ${filtered.length === 1 ? 'project' : 'projects'}</span>
+        <div class="toolbar-row" style="justify-content:space-between;flex-wrap:wrap;">
+          <div class="actions-inline" style="gap:12px;">
+            <input id="proj-search" class="input input-search" placeholder="Filter projects by name or ID..." value="${esc(state.projectSearch)}" />
+            <span class="subtle tabular" style="font-size:12px;">${filtered.length} ${filtered.length === 1 ? 'project' : 'projects'}</span>
+          </div>
+          ${deleteAllBtn}
         </div>
 
         <div class="table-wrap">
@@ -573,7 +956,7 @@
             state.loadingProjects
               ? '<div class="empty-state"><p>Loading projects...</p></div>'
               : filtered.length === 0
-                ? `<div class="empty-state"><h3>${state.projects.length === 0 ? 'No projects yet' : 'No matching projects'}</h3><p>${state.projects.length === 0 ? 'Create a project or send project_create through /mcp.' : 'Try clearing the filter.'}</p></div>`
+                ? `<div class="empty-state"><h3>${state.projects.length === 0 ? 'No projects yet' : 'No matching projects'}</h3><p>${state.projects.length === 0 ? 'Create a project, import an existing .rbxlx/.xml file, or call project_create through /mcp.' : 'Try clearing the filter.'}</p></div>`
                 : `<table class="data-table">
                     <thead>
                       <tr>
@@ -594,6 +977,57 @@
     `;
 
     document.getElementById('new-project-btn').onclick = openNewProjectModal;
+    document.getElementById('import-xml-btn').onclick = openImportXmlModal;
+
+    const syncMongoBtn = document.getElementById('sync-mongo-btn');
+    if (syncMongoBtn) {
+      syncMongoBtn.onclick = async () => {
+        syncMongoBtn.disabled = true;
+        syncMongoBtn.textContent = 'Syncing...';
+        try {
+          const res = await apiRequest('/api/storage/sync-to-mongo', { method: 'POST' });
+          if (res.status) state.storageStatus = res.status;
+          notify(`Synced ${res.syncedProjects || 0} project(s) to MongoDB.`, 'success');
+          renderProjects(main);
+        } catch (err) {
+          notify(err.message, 'error');
+          syncMongoBtn.disabled = false;
+          syncMongoBtn.textContent = 'Sync to MongoDB';
+        }
+      };
+    }
+
+    const delAllStart = document.getElementById('del-all-start');
+    if (delAllStart) {
+      delAllStart.onclick = () => {
+        state.confirmDeleteAllProjects = true;
+        renderProjects(main);
+      };
+    }
+    const delAllCancel = document.getElementById('del-all-cancel');
+    if (delAllCancel) {
+      delAllCancel.onclick = () => {
+        state.confirmDeleteAllProjects = false;
+        renderProjects(main);
+      };
+    }
+    const delAllConfirm = document.getElementById('del-all-confirm');
+    if (delAllConfirm) {
+      delAllConfirm.onclick = async () => {
+        try {
+          const res = await apiRequest('/api/projects?confirm=true', { method: 'DELETE' });
+          state.confirmDeleteAllProjects = false;
+          state.activeProjectId = null;
+          await loadProjects();
+          await loadActiveProject();
+          notify(`Deleted ${res.deletedCount || 0} project(s).`, 'success');
+          render();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      };
+    }
+
     const searchEl = document.getElementById('proj-search');
     searchEl.oninput = (e) => {
       state.projectSearch = e.target.value;
@@ -617,6 +1051,31 @@
       btn.onclick = (e) => {
         e.stopPropagation();
         compileProject(btn.dataset.id);
+      };
+    });
+    main.querySelectorAll('.proj-edit').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const proj = state.projects.find((p) => p.id === btn.dataset.id);
+        openEditProjectModal(proj);
+      };
+    });
+    main.querySelectorAll('.proj-dup').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        try {
+          const res = await apiRequest(`/api/projects/${encodeURIComponent(btn.dataset.id)}/duplicate`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+          await loadProjects();
+          if (res.project && res.project.id) state.activeProjectId = res.project.id;
+          await loadActiveProject();
+          notify(`Duplicated as "${res.project ? res.project.name : ''}".`, 'success');
+          render();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
       };
     });
     main.querySelectorAll('.proj-del').forEach((btn) => {
@@ -840,6 +1299,13 @@
             <div class="actions-inline">
               <button type="button" class="btn btn-ghost btn-xs" id="tree-expand">Expand</button>
               <button type="button" class="btn btn-ghost btn-xs" id="tree-collapse">Collapse</button>
+              ${
+                state.objects.length > 0
+                  ? state.confirmClearObjects
+                    ? `<button type="button" class="btn btn-danger btn-xs" id="tree-clear-confirm">Confirm</button><button type="button" class="btn btn-ghost btn-xs" id="tree-clear-cancel">Cancel</button>`
+                    : `<button type="button" class="btn btn-ghost btn-xs danger-text" id="tree-clear-start">Clear All</button>`
+                  : ''
+              }
               <button type="button" class="btn btn-primary btn-xs" id="tree-add">Add</button>
             </div>
           </div>
@@ -855,6 +1321,40 @@
     document.getElementById('tree-add').onclick = openNewObjectModal;
     const emptyAdd = document.getElementById('empty-add-obj');
     if (emptyAdd) emptyAdd.onclick = openNewObjectModal;
+
+    const clearStart = document.getElementById('tree-clear-start');
+    if (clearStart) {
+      clearStart.onclick = () => {
+        state.confirmClearObjects = true;
+        renderExplorer(main);
+      };
+    }
+    const clearCancel = document.getElementById('tree-clear-cancel');
+    if (clearCancel) {
+      clearCancel.onclick = () => {
+        state.confirmClearObjects = false;
+        renderExplorer(main);
+      };
+    }
+    const clearConfirm = document.getElementById('tree-clear-confirm');
+    if (clearConfirm) {
+      clearConfirm.onclick = async () => {
+        try {
+          const res = await apiRequest(`/api/projects/${encodeURIComponent(state.activeProjectId)}/objects`, {
+            method: 'DELETE',
+          });
+          state.confirmClearObjects = false;
+          state.selectedObjectId = null;
+          state.selectedObjectXml = '';
+          await loadProjects();
+          await loadActiveProject();
+          notify(`Cleared ${res.deletedCount || 0} object(s).`, 'success');
+          render();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      };
+    }
 
     document.getElementById('tree-expand').onclick = () => {
       if (!state.tree) return;
@@ -1170,6 +1670,11 @@
                               <button type="button" class="btn btn-secondary btn-xs preview-build-btn" data-file="${esc(b.filename)}">Inspect XML</button>
                               <button type="button" class="btn btn-ghost btn-xs copy-build-url" data-url="${esc(b.downloadUrl)}">Copy URL</button>
                               <a class="btn btn-primary btn-xs" href="/downloads/${encodeURIComponent(state.activeProjectId)}/${encodeURIComponent(b.filename)}" download="${esc(b.filename)}">Download</a>
+                              ${
+                                state.confirmDeleteBuild === b.filename
+                                  ? `<button type="button" class="btn btn-danger btn-xs del-build-confirm" data-file="${esc(b.filename)}">Confirm</button>`
+                                  : `<button type="button" class="btn btn-ghost btn-xs del-build-btn danger-text" data-file="${esc(b.filename)}">Delete</button>`
+                              }
                             </div>
                           </td>
                         </tr>
@@ -1270,6 +1775,31 @@
       btn.onclick = () => copyText(btn.dataset.url, 'Download URL');
     });
 
+    main.querySelectorAll('.del-build-btn').forEach((btn) => {
+      btn.onclick = () => {
+        state.confirmDeleteBuild = btn.dataset.file;
+        renderBuilds(main);
+      };
+    });
+
+    main.querySelectorAll('.del-build-confirm').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await apiRequest(
+            `/api/projects/${encodeURIComponent(state.activeProjectId)}/builds/${encodeURIComponent(btn.dataset.file)}`,
+            { method: 'DELETE' }
+          );
+          state.confirmDeleteBuild = null;
+          await loadProjects();
+          await loadActiveProject();
+          notify(`Deleted build "${btn.dataset.file}".`, 'success');
+          renderBuilds(main);
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      };
+    });
+
     main.querySelectorAll('.preview-build-btn').forEach((btn) => {
       btn.onclick = async () => {
         try {
@@ -1281,7 +1811,7 @@
             <div class="modal-head">
               <div>
                 <h2 class="mono" style="font-size:15px;">${esc(data.filename)}</h2>
-                ${data.truncated ? '<p class="state-warn" style="font-size:11.5px;margin-top:4px;">Preview truncated to 250 KB.</p>' : ''}
+                ${data.truncated ? '<p class="state-warn" style="font-size:11.5px;margin-top:4px;">Preview truncated to 1 MB. Download for full file.</p>' : ''}
               </div>
               <div class="actions-inline">
                 <button type="button" class="btn btn-secondary btn-xs" id="copy-preview-xml">Copy</button>
@@ -1305,13 +1835,23 @@
     const pid = state.activeProjectId || 'obby-starter-arena';
     const map = {
       mcp_docs_get: {},
+      storage_status: {},
       project_list: {},
       project_create: { project_name: 'My New Game', project_id: 'my-new-game' },
+      project_update: { project_id: pid, project_name: 'Renamed Game', description: 'Updated description' },
+      project_duplicate: { project_id: pid, new_name: 'Cloned Project' },
       project_status: { project_id: pid },
       project_tree: { project_id: pid },
       project_validate: { project_id: pid },
+      project_validate_xml: { xml_content: '<roblox version="4"><Item class="Workspace" referent="RBX1"><Properties><string name="Name">Workspace</string></Properties></Item></roblox>' },
+      project_import_xml: {
+        project_name: 'Imported Place',
+        source_filename: 'place.rbxlx',
+        xml_content: '<roblox version="4"><Item class="Part" referent="RBX1"><Properties><string name="Name">ImportedPart</string><bool name="Anchored">true</bool></Properties></Item></roblox>',
+      },
       project_compile: { project_id: pid, output_filename: `${pid}.rbxlx` },
       project_download: { project_id: pid },
+      build_delete: { project_id: pid, filename: `${pid}.rbxlx` },
       object_list: { project_id: pid },
       object_get: { project_id: pid, filename: 'Baseplate.part' },
       object_create: {
@@ -1326,8 +1866,12 @@
       },
       object_update: { project_id: pid, filename: 'Baseplate.part', updates: { Properties: { Material: 'Slate' } } },
       object_delete: { project_id: pid, filename: 'Beacon.part' },
+      objects_clear: { project_id: pid },
+      asset_list: { project_id: pid },
       asset_add: { project_id: pid, name: 'Victory Chime', asset_type: 'audio', asset_id: '138081509' },
+      asset_delete: { project_id: pid, asset_id: 'replace-with-asset-id' },
       project_delete: { project_id: 'replace-with-id' },
+      projects_delete_all: { confirm: false },
     };
     state.rpcTool = name;
     state.rpcArgs = JSON.stringify(map[name] || { project_id: pid }, null, 2);
@@ -1616,6 +2160,7 @@
     try {
       const meta = await apiRequest('/api/meta');
       if (meta.assetTypes && meta.assetTypes.length) state.assetTypes = meta.assetTypes;
+      if (meta.storage) state.storageStatus = meta.storage;
     } catch {
       // ignore meta fallback
     }

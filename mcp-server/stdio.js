@@ -10,8 +10,13 @@
 const readline = require('readline');
 const { handleMcpMessage } = require('./lib/mcpProtocol');
 const { ensureSeedProject } = require('./lib/seed');
+const storage = require('./lib/storage');
+const mongoSync = require('./lib/mongoSync');
 
 async function start() {
+  if (mongoSync.isEnabled()) {
+    await mongoSync.hydrateFromMongo(storage);
+  }
   await ensureSeedProject();
 
   const rl = readline.createInterface({

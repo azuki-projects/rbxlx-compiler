@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { makeStorageKey } = require('./parser');
+const mongoSync = require('./mongoSync');
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data', 'projects');
 
@@ -131,7 +132,13 @@ function createProject(projectName, optionalId, description) {
     lastValidation: null,
   };
   atomicWriteJson(metaPath, metadata);
+  void mongoSync.saveProjectMeta(metadata);
   return metadata;
+}
+
+function getRawProjectMeta(projectId) {
+  const { metaPath } = ensureProjectStructure(projectId);
+  return readJsonSafe(metaPath);
 }
 
 function getProject(projectId) {
@@ -159,6 +166,7 @@ function updateProjectMetadata(projectId, patch) {
     updatedAt: new Date().toISOString(),
   };
   atomicWriteJson(metaPath, updated);
+  void mongoSync.saveProjectMeta(updated);
   return updated;
 }
 
@@ -187,7 +195,38 @@ function deleteProject(projectId) {
     throw err;
   }
   fs.rmSync(dir, { recursive: true, force: true });
+  void mongoSync.deleteProjectAll(safeId);
   return { deleted: true, project_id: safeId };
+}
+
+function deleteAllProjects() {
+  const projects = listProjects();
+  const ids = [];
+  for (const p of projects) {
+    const { dir } = getProjectDir(p.id);
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      ids.push(p.id);
+    }
+  }
+  void mongoSync.deleteAllProjects();
+  return { deleted: true, deletedCount: ids.length, deletedIds: ids };
+}
+
+function duplicateProject(sourceId, newName, optionalNewId) {
+  const sourceMeta = getRawProjectMeta(sourceId);
+  const name = String(newName || `${sourceMeta.name} Copy`).trim();
+  const created = createProject(name, optionalNewId, sourceMeta.description);
+
+  const objects = listObjects(sourceId);
+  for (const obj of objects) {
+    saveObject(created.id, { ...obj, updatedAt: new Date().toISOString() });
+  }
+  const assets = listAssets(sourceId);
+  for (const a of assets) {
+    addAsset(created.id, a);
+  }
+  return getProject(created.id);
 }
 
 function listObjects(projectId) {
@@ -210,13 +249,11 @@ function findObjectFile(projectId, identifier) {
   const target = String(identifier || '').trim();
   if (!target) return null;
 
-  // 1. Direct storage key match
   const directKeyPath = resolveSafePath(objectsDir, `${makeStorageKey(target)}.json`);
   if (fs.existsSync(directKeyPath)) {
     return { filePath: directKeyPath, record: readJsonSafe(directKeyPath) };
   }
 
-  // 2. Scan for exact id, exact filename, case-insensitive filename, or exact Name
   const files = fs.readdirSync(objectsDir).filter((f) => f.endsWith('.json'));
   const lower = target.toLowerCase();
 
@@ -247,49 +284,61 @@ function getObject(projectId, identifier) {
 }
 
 function saveObject(projectId, record) {
-  const { objectsDir } = ensureProjectStructure(projectId);
+  const { objectsDir, safeId } = ensureProjectStructure(projectId);
   const key = makeStorageKey(record.id);
   const filePath = resolveSafePath(objectsDir, `${key}.json`);
   const stored = { ...record, storageKey: key };
   atomicWriteJson(filePath, stored);
-  updateProjectMetadata(projectId, {});
+  void mongoSync.saveObject(safeId, stored);
+  updateProjectMetadata(safeId, {});
   return stored;
 }
 
 function deleteObject(projectId, identifier, cascade = false) {
-  const { objectsDir } = ensureProjectStructure(projectId);
-  const found = findObjectFile(projectId, identifier);
+  const { objectsDir, safeId } = ensureProjectStructure(projectId);
+  const found = findObjectFile(safeId, identifier);
   if (!found) {
     return { deleted: false, reason: 'Object not found' };
   }
 
   const deletedIds = [found.record.id];
   fs.unlinkSync(found.filePath);
+  void mongoSync.deleteObject(safeId, found.record.id);
 
   if (cascade) {
-    const all = listObjects(projectId);
+    const all = listObjects(safeId);
     const queue = [found.record.id];
     const removedSet = new Set(queue);
     while (queue.length > 0) {
       const parentId = queue.shift();
       const children = all.filter((o) => {
         if (removedSet.has(o.id)) return false;
-        return o.Parent === parentId || o.Parent === found.record.Name;
+        return o.Parent === parentId;
       });
       for (const child of children) {
-        if (child.Parent === parentId) {
-          const cf = resolveSafePath(objectsDir, `${makeStorageKey(child.id)}.json`);
-          if (fs.existsSync(cf)) fs.unlinkSync(cf);
-          removedSet.add(child.id);
-          deletedIds.push(child.id);
-          queue.push(child.id);
-        }
+        const cf = resolveSafePath(objectsDir, `${makeStorageKey(child.id)}.json`);
+        if (fs.existsSync(cf)) fs.unlinkSync(cf);
+        void mongoSync.deleteObject(safeId, child.id);
+        removedSet.add(child.id);
+        deletedIds.push(child.id);
+        queue.push(child.id);
       }
     }
   }
 
-  updateProjectMetadata(projectId, {});
+  updateProjectMetadata(safeId, {});
   return { deleted: true, deletedIds, deletedCount: deletedIds.length };
+}
+
+function clearProjectObjects(projectId) {
+  const { objectsDir, safeId } = ensureProjectStructure(projectId);
+  const files = fs.readdirSync(objectsDir).filter((f) => f.endsWith('.json'));
+  for (const f of files) {
+    fs.unlinkSync(resolveSafePath(objectsDir, f));
+  }
+  void mongoSync.clearProjectObjects(safeId);
+  updateProjectMetadata(safeId, { lastValidation: null });
+  return { cleared: true, deletedCount: files.length };
 }
 
 function listAssets(projectId) {
@@ -298,7 +347,7 @@ function listAssets(projectId) {
 }
 
 function addAsset(projectId, asset) {
-  const { assetsPath } = ensureProjectStructure(projectId);
+  const { assetsPath, safeId } = ensureProjectStructure(projectId);
   const assets = readJsonSafe(assetsPath, []);
   const id = asset.id || `asset_${crypto.randomBytes(4).toString('hex')}`;
   const entry = {
@@ -312,7 +361,6 @@ function addAsset(projectId, asset) {
     createdAt: new Date().toISOString(),
   };
 
-  // Normalize numeric Roblox asset IDs into rbxassetid:// URIs
   if (entry.asset_id && /^\d+$/.test(entry.asset_id) && !entry.url) {
     entry.url = `rbxassetid://${entry.asset_id}`;
   } else if (!entry.url && entry.asset_id) {
@@ -326,19 +374,21 @@ function addAsset(projectId, asset) {
     assets.push(entry);
   }
   atomicWriteJson(assetsPath, assets);
-  updateProjectMetadata(projectId, {});
+  void mongoSync.saveAssets(safeId, assets);
+  updateProjectMetadata(safeId, {});
   return entry;
 }
 
 function deleteAsset(projectId, assetId) {
-  const { assetsPath } = ensureProjectStructure(projectId);
+  const { assetsPath, safeId } = ensureProjectStructure(projectId);
   const assets = readJsonSafe(assetsPath, []);
   const next = assets.filter((a) => a.id !== assetId);
   if (next.length === assets.length) {
     return { deleted: false };
   }
   atomicWriteJson(assetsPath, next);
-  updateProjectMetadata(projectId, {});
+  void mongoSync.saveAssets(safeId, next);
+  updateProjectMetadata(safeId, {});
   return { deleted: true, id: assetId };
 }
 
@@ -349,14 +399,19 @@ function saveBuildFile(projectId, outputFilename, xmlContent) {
   fs.writeFileSync(filePath, xmlContent, 'utf8');
   const buffer = Buffer.from(xmlContent, 'utf8');
   const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-
-  return {
+  const meta = {
     filename: safeName,
     filePath,
     sizeBytes: buffer.length,
     sha256,
     createdAt: new Date().toISOString(),
   };
+  void mongoSync.saveBuildFile(safeId, safeName, xmlContent, {
+    sizeBytes: meta.sizeBytes,
+    sha256: meta.sha256,
+    createdAt: meta.createdAt,
+  });
+  return meta;
 }
 
 function getBuildFilePath(projectId, filename) {
@@ -376,23 +431,45 @@ function getBuildFilePath(projectId, filename) {
   return { filePath, filename: baseName, projectId: safeId };
 }
 
+function deleteBuildFile(projectId, filename) {
+  const verified = getBuildFilePath(projectId, filename);
+  fs.unlinkSync(verified.filePath);
+  void mongoSync.deleteBuildFile(verified.projectId, verified.filename);
+
+  const meta = getRawProjectMeta(verified.projectId);
+  const nextBuilds = (meta.builds || []).filter((b) => b.filename !== verified.filename);
+  const nextLatest = nextBuilds[0] || null;
+  updateProjectMetadata(verified.projectId, {
+    builds: nextBuilds,
+    latestBuild: nextLatest,
+    lastCompileStatus: nextLatest ? meta.lastCompileStatus : 'not_compiled',
+  });
+  return { deleted: true, project_id: verified.projectId, filename: verified.filename };
+}
+
 module.exports = {
   getBaseDir,
   sanitizeProjectId,
   sanitizeFilename,
   resolveSafePath,
   createProject,
+  getRawProjectMeta,
   getProject,
   updateProjectMetadata,
   listProjects,
   deleteProject,
+  deleteAllProjects,
+  duplicateProject,
   listObjects,
   getObject,
   saveObject,
   deleteObject,
+  clearProjectObjects,
   listAssets,
   addAsset,
   deleteAsset,
   saveBuildFile,
   getBuildFilePath,
+  deleteBuildFile,
+  mongoSync,
 };

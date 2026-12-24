@@ -9,11 +9,12 @@
     "start": "node server.js",
     "build": "node -e \"console.log('Pure Node.js CommonJS project — no build step required.')\"",
     "clean": "rm -rf data/tmp",
-    "lint": "node --check server.js && node --check mcp-server/index.js && node --check mcp-server/stdio.js && node --check mcp-server/lib/constants.js && node --check mcp-server/lib/xmlUtils.js && node --check mcp-server/lib/typeSerializers.js && node --check mcp-server/lib/parser.js && node --check mcp-server/lib/storage.js && node --check mcp-server/lib/validator.js && node --check mcp-server/lib/compiler.js && node --check mcp-server/lib/tools.js && node --check mcp-server/lib/docs.js && node --check mcp-server/lib/mcpProtocol.js && node --check mcp-server/lib/seed.js && node --check public/app.js",
+    "lint": "node --check server.js && node --check mcp-server/index.js && node --check mcp-server/stdio.js && node --check mcp-server/lib/constants.js && node --check mcp-server/lib/xmlUtils.js && node --check mcp-server/lib/xmlValidator.js && node --check mcp-server/lib/typeSerializers.js && node --check mcp-server/lib/parser.js && node --check mcp-server/lib/decompiler.js && node --check mcp-server/lib/mongoSync.js && node --check mcp-server/lib/storage.js && node --check mcp-server/lib/validator.js && node --check mcp-server/lib/compiler.js && node --check mcp-server/lib/tools.js && node --check mcp-server/lib/docs.js && node --check mcp-server/lib/mcpProtocol.js && node --check mcp-server/lib/seed.js && node --check public/app.js",
     "mcp:stdio": "node mcp-server/stdio.js"
   },
   "dependencies": {
     "dotenv": "^17.2.3",
-    "express": "^4.21.2"
+    "express": "^4.21.2",
+    "mongodb": "^8.0.0"
   }
 }

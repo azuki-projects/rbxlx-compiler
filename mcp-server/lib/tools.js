@@ -4,11 +4,15 @@ const storage = require('./storage');
 const { normalizeObject, flattenObjectWithChildren } = require('./parser');
 const { validateProject } = require('./validator');
 const { buildProjectTree, compileProjectToRbxlx, previewObjectXml } = require('./compiler');
+const { validateRobloxXml } = require('./xmlValidator');
+const { decompileRbxlxToObjects } = require('./decompiler');
 const { ASSET_TYPES } = require('./constants');
 
 function getBaseUrl(context = {}) {
   if (context.baseUrl) return String(context.baseUrl).replace(/\/+$/, '');
-  if (process.env.APP_URL) return String(process.env.APP_URL).replace(/\/+$/, '');
+  if (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
+    return String(process.env.APP_URL).replace(/\/+$/, '');
+  }
   const port = process.env.PORT || 3000;
   return `http://localhost:${port}`;
 }
@@ -18,13 +22,13 @@ function buildDownloadUrl(projectId, filename, context = {}) {
 }
 
 /**
- * Full MCP Tool Registry with JSON Schema definitions and descriptions.
+ * Full MCP Tool Registry (no artificial call/object/build limits).
  */
 const TOOL_DEFINITIONS = [
   {
     name: 'mcp_docs_get',
     description:
-      'IMPORTANT: Read this FIRST before creating projects. Returns the complete RBXLX Maker MCP documentation including naming conventions, supported Roblox classes, property data type formats, hierarchy rules, and a full game example.',
+      'IMPORTANT: Read this FIRST before creating projects. Returns the complete RBXLX Maker MCP documentation including naming conventions, supported Roblox classes, property data type formats, XML import/decompilation, MongoDB storage, and a full game example.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -34,6 +38,11 @@ const TOOL_DEFINITIONS = [
         },
       },
     },
+  },
+  {
+    name: 'storage_status',
+    description: 'Returns the active persistence backend status (MongoDB via env DB or isolated local filesystem fallback).',
+    inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'project_create',
@@ -49,21 +58,83 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
-    name: 'project_list',
-    description: 'Lists all stored Roblox projects with object counts and compilation status.',
+    name: 'project_update',
+    description: 'Renames a project or updates its description.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      required: ['project_id'],
+      properties: {
+        project_id: { type: 'string', description: 'Target project ID.' },
+        project_name: { type: 'string', description: 'New display name.' },
+        description: { type: 'string', description: 'New description.' },
+      },
     },
   },
   {
+    name: 'project_duplicate',
+    description: 'Clones an existing project along with all its objects and asset references.',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id'],
+      properties: {
+        project_id: { type: 'string', description: 'Source project ID.' },
+        new_name: { type: 'string', description: 'Optional name for the duplicated project.' },
+        new_id: { type: 'string', description: 'Optional ID for the duplicated project.' },
+      },
+    },
+  },
+  {
+    name: 'project_list',
+    description: 'Lists all stored Roblox projects with object counts and compilation status.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
     name: 'project_delete',
-    description: 'Permanently deletes a project and all its isolated objects, assets, and builds.',
+    description: 'Permanently deletes a project and all its isolated objects, assets, and compiled builds from disk and MongoDB.',
     inputSchema: {
       type: 'object',
       required: ['project_id'],
       properties: {
         project_id: { type: 'string', description: 'ID of the project to delete.' },
+      },
+    },
+  },
+  {
+    name: 'projects_delete_all',
+    description: 'Permanently deletes ALL projects, objects, assets, and builds from local storage and MongoDB.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        confirm: { type: 'boolean', description: 'Must be true to confirm deleting every project.' },
+      },
+    },
+  },
+  {
+    name: 'project_validate_xml',
+    description:
+      'Strictly validates an uploaded .rbxlx or .xml Roblox place file BEFORE uncompiling. Rejects XXE/DOCTYPE/ENTITY declarations, binary .rbxl files, malformed XML, mismatched tags, and non-<roblox> roots. Returns line/column errors, warnings, services, and class stats.',
+    inputSchema: {
+      type: 'object',
+      required: ['xml_content'],
+      properties: {
+        xml_content: { type: 'string', description: 'Raw UTF-8 .rbxlx or .xml content.' },
+      },
+    },
+  },
+  {
+    name: 'project_import_xml',
+    description:
+      'Validates and uncompiles (decompiles) an uploaded .rbxlx or .xml Roblox place file into editable structured project objects. Creates a new project by default, or merges into merge_into_project_id when supplied.',
+    inputSchema: {
+      type: 'object',
+      required: ['xml_content'],
+      properties: {
+        xml_content: { type: 'string', description: 'Raw UTF-8 .rbxlx or .xml content.' },
+        project_name: { type: 'string', description: 'Name for the newly created project (when not merging).' },
+        project_id: { type: 'string', description: 'Optional unique slug ID for the new project.' },
+        description: { type: 'string', description: 'Optional description.' },
+        merge_into_project_id: { type: 'string', description: 'If provided, uncompiled objects are added into this existing project instead of creating a new one.' },
+        source_filename: { type: 'string', description: 'Original uploaded filename (used as default project name).' },
       },
     },
   },
@@ -76,21 +147,14 @@ const TOOL_DEFINITIONS = [
       required: ['project_id', 'filename', 'object_data'],
       properties: {
         project_id: { type: 'string', description: 'Target project ID.' },
-        filename: {
-          type: 'string',
-          description: 'Filename whose extension identifies the Roblox ClassName (e.g. "Baseplate.part", "Door.part", "House.model", "HUD.screengui", "Main.script").',
-        },
-        object_data: {
-          type: 'object',
-          description: 'Structured definition containing Name, ClassName, Parent, Properties, Attributes, Tags, ObjectReferences, Source (for scripts), and optional Children.',
-        },
+        filename: { type: 'string', description: 'Filename whose extension identifies the Roblox ClassName.' },
+        object_data: { type: 'object', description: 'Structured object definition JSON.' },
       },
     },
   },
   {
     name: 'object_update',
-    description:
-      'Updates an existing object\'s properties, parent, source code, attributes, tags, or references without overwriting unrelated objects or fields.',
+    description: 'Updates an existing object\'s properties, parent, source code, attributes, tags, or references.',
     inputSchema: {
       type: 'object',
       required: ['project_id'],
@@ -98,28 +162,33 @@ const TOOL_DEFINITIONS = [
         project_id: { type: 'string', description: 'Target project ID.' },
         object_id: { type: 'string', description: 'Object unique ID (or pass filename).' },
         filename: { type: 'string', description: 'Object filename or Name if object_id is omitted.' },
-        updates: {
-          type: 'object',
-          description: 'Partial update fields (Properties are shallow-merged; Attributes are shallow-merged; Source, Parent, Name, Tags, ObjectReferences replace when provided).',
-        },
-        object_data: {
-          type: 'object',
-          description: 'Alias for updates.',
-        },
+        updates: { type: 'object', description: 'Partial update fields.' },
+        object_data: { type: 'object', description: 'Alias for updates.' },
       },
     },
   },
   {
     name: 'object_delete',
-    description: 'Deletes an object from the project by object_id or filename. Set cascade=true to remove direct/nested descendants.',
+    description: 'Deletes an object from the project by object_id or filename. Set cascade=true to remove nested descendants.',
     inputSchema: {
       type: 'object',
       required: ['project_id'],
       properties: {
         project_id: { type: 'string', description: 'Target project ID.' },
         object_id: { type: 'string', description: 'Unique ID of the object to delete.' },
-        filename: { type: 'string', description: 'Filename or Name of the object if object_id is omitted.' },
-        cascade: { type: 'boolean', description: 'If true, also delete descendant objects parented under this object.' },
+        filename: { type: 'string', description: 'Filename or Name if object_id is omitted.' },
+        cascade: { type: 'boolean', description: 'If true, also delete descendant objects.' },
+      },
+    },
+  },
+  {
+    name: 'objects_clear',
+    description: 'Removes all objects inside a project while preserving the project metadata and builds.',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id'],
+      properties: {
+        project_id: { type: 'string', description: 'Target project ID.' },
       },
     },
   },
@@ -133,27 +202,38 @@ const TOOL_DEFINITIONS = [
         project_id: { type: 'string', description: 'Target project ID.' },
         object_id: { type: 'string', description: 'Unique object ID.' },
         filename: { type: 'string', description: 'Filename or Name if object_id is omitted.' },
-        include_xml: { type: 'boolean', description: 'Include serialized .rbxlx XML snippet for this object.' },
+        include_xml: { type: 'boolean', description: 'Include serialized .rbxlx XML snippet.' },
       },
     },
   },
   {
     name: 'object_list',
-    description: 'Lists objects in a project with optional filters by ClassName, Parent, or text search.',
+    description: 'Lists all objects in a project with optional filters by ClassName, Parent, or search term.',
     inputSchema: {
       type: 'object',
       required: ['project_id'],
       properties: {
         project_id: { type: 'string', description: 'Target project ID.' },
-        class_filter: { type: 'string', description: 'Optional exact Roblox ClassName filter (e.g. "Part", "Script").' },
-        parent_filter: { type: 'string', description: 'Optional Parent filter (service name, object Name, or ID).' },
-        search: { type: 'string', description: 'Optional case-insensitive substring search on Name, filename, or ClassName.' },
+        class_filter: { type: 'string', description: 'Optional exact Roblox ClassName filter.' },
+        parent_filter: { type: 'string', description: 'Optional Parent filter.' },
+        search: { type: 'string', description: 'Optional case-insensitive substring search.' },
       },
     },
   },
   {
     name: 'project_tree',
-    description: 'Returns the complete resolved Roblox DataModel hierarchy tree (Services -> Folders/Models -> Instances) regardless of file upload order.',
+    description: 'Returns the complete resolved Roblox DataModel hierarchy tree regardless of upload order.',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id'],
+      properties: {
+        project_id: { type: 'string', description: 'Target project ID.' },
+      },
+    },
+  },
+  {
+    name: 'asset_list',
+    description: 'Lists all asset references registered in a project.',
     inputSchema: {
       type: 'object',
       required: ['project_id'],
@@ -164,7 +244,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'asset_add',
-    description: `Registers an asset reference (image, decal, mesh, audio, animation, model, texture, etc.) in the project's isolated asset registry. Allowed types: ${ASSET_TYPES.join(', ')}.`,
+    description: `Registers an asset reference in the project. Allowed types: ${ASSET_TYPES.join(', ')}.`,
     inputSchema: {
       type: 'object',
       required: ['project_id', 'name', 'asset_type'],
@@ -172,10 +252,34 @@ const TOOL_DEFINITIONS = [
         project_id: { type: 'string', description: 'Target project ID.' },
         name: { type: 'string', description: 'Descriptive name for the asset.' },
         asset_type: { type: 'string', enum: ASSET_TYPES, description: 'Category of Roblox asset.' },
-        asset_id: { type: 'string', description: 'Numeric Roblox asset ID (auto-formatted as rbxassetid://ID) or URI.' },
+        asset_id: { type: 'string', description: 'Numeric Roblox asset ID or URI.' },
         url: { type: 'string', description: 'Explicit rbxassetid:// or asset URL.' },
         description: { type: 'string', description: 'Optional usage notes.' },
-        metadata: { type: 'object', description: 'Optional structured metadata.' },
+        metadata: { type: 'object', description: 'Optional metadata.' },
+      },
+    },
+  },
+  {
+    name: 'asset_delete',
+    description: 'Deletes an asset reference from a project.',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id', 'asset_id'],
+      properties: {
+        project_id: { type: 'string', description: 'Target project ID.' },
+        asset_id: { type: 'string', description: 'ID of the asset record to delete.' },
+      },
+    },
+  },
+  {
+    name: 'build_delete',
+    description: 'Deletes a specific compiled .rbxlx build artifact from disk and MongoDB.',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id', 'filename'],
+      properties: {
+        project_id: { type: 'string', description: 'Target project ID.' },
+        filename: { type: 'string', description: 'Exact .rbxlx build filename.' },
       },
     },
   },
@@ -194,20 +298,20 @@ const TOOL_DEFINITIONS = [
   {
     name: 'project_compile',
     description:
-      'Compiles all project objects into one genuine Roblox Studio XML (.rbxlx) file, resolves all parent-child relationships and object references, saves it to isolated storage, and returns its HTTP download URL.',
+      'Compiles all project objects into one genuine Roblox Studio XML (.rbxlx) file, saves it to disk and MongoDB (when DB env is set), and returns its HTTP download URL.',
     inputSchema: {
       type: 'object',
       required: ['project_id'],
       properties: {
         project_id: { type: 'string', description: 'Target project ID.' },
-        output_filename: { type: 'string', description: 'Desired output filename (e.g. "MyGame.rbxlx"). Defaults to "<project_id>.rbxlx".' },
-        strict: { type: 'boolean', description: 'If true, refuse compilation when any validation error exists.' },
+        output_filename: { type: 'string', description: 'Desired output filename (e.g. "MyGame.rbxlx").' },
+        strict: { type: 'boolean', description: 'If true, block compilation on any validation error.' },
       },
     },
   },
   {
     name: 'project_status',
-    description: 'Returns project metadata, object counts, script counts, asset counts, last validation summary, and compilation status.',
+    description: 'Returns project metadata, object counts, script counts, asset counts, storage status, last validation summary, and compilation status.',
     inputSchema: {
       type: 'object',
       required: ['project_id'],
@@ -224,15 +328,12 @@ const TOOL_DEFINITIONS = [
       required: ['project_id'],
       properties: {
         project_id: { type: 'string', description: 'Target project ID.' },
-        filename: { type: 'string', description: 'Optional specific build filename. Defaults to the latest compiled build.' },
+        filename: { type: 'string', description: 'Optional specific build filename.' },
       },
     },
   },
 ];
 
-/**
- * Executes an MCP tool by name with validated parameters.
- */
 async function executeTool(toolName, args = {}, context = {}) {
   const { getDocsJson } = require('./docs');
 
@@ -240,14 +341,13 @@ async function executeTool(toolName, args = {}, context = {}) {
     case 'mcp_docs_get': {
       const docs = getDocsJson(getBaseUrl(context));
       if (args && args.section && docs.sections && docs.sections[args.section]) {
-        return {
-          title: docs.title,
-          section: args.section,
-          data: docs.sections[args.section],
-        };
+        return { title: docs.title, section: args.section, data: docs.sections[args.section] };
       }
       return docs;
     }
+
+    case 'storage_status':
+      return storage.mongoSync.getStatus();
 
     case 'project_create': {
       const project = storage.createProject(
@@ -258,15 +358,36 @@ async function executeTool(toolName, args = {}, context = {}) {
       return {
         success: true,
         project,
+        storage: storage.mongoSync.getStatus().backend,
         next_step:
-          'Add Roblox objects using object_create (Baseplate.part, SpawnLocation.spawnlocation, scripts, GUIs, Models, Tools, etc.), then call project_validate and project_compile.',
+          'Add Roblox objects using object_create or import an existing .rbxlx/.xml with project_import_xml, then run project_validate and project_compile.',
       };
+    }
+
+    case 'project_update': {
+      if (!args.project_id) throw new Error('project_id is required.');
+      const patch = {};
+      if (args.project_name !== undefined && String(args.project_name).trim()) {
+        patch.name = String(args.project_name).trim();
+      }
+      if (args.description !== undefined) {
+        patch.description = String(args.description).trim();
+      }
+      const updated = storage.updateProjectMetadata(args.project_id, patch);
+      return { success: true, project: updated };
+    }
+
+    case 'project_duplicate': {
+      if (!args.project_id) throw new Error('project_id is required.');
+      const cloned = storage.duplicateProject(args.project_id, args.new_name, args.new_id);
+      return { success: true, project: cloned };
     }
 
     case 'project_list': {
       const projects = storage.listProjects();
       return {
         count: projects.length,
+        storage: storage.mongoSync.getStatus(),
         projects: projects.map((p) => ({
           ...p,
           downloadUrl: p.latestBuild
@@ -276,8 +397,81 @@ async function executeTool(toolName, args = {}, context = {}) {
       };
     }
 
-    case 'project_delete': {
+    case 'project_delete':
       return storage.deleteProject(args.project_id);
+
+    case 'projects_delete_all': {
+      if (!args.confirm) {
+        throw new Error('Pass confirm: true to permanently delete all projects.');
+      }
+      return storage.deleteAllProjects();
+    }
+
+    case 'project_validate_xml': {
+      const result = validateRobloxXml(args.xml_content);
+      return {
+        valid: result.valid,
+        errorCount: result.errorCount,
+        warningCount: result.warningCount,
+        errors: result.errors,
+        warnings: result.warnings,
+        stats: result.stats,
+      };
+    }
+
+    case 'project_import_xml': {
+      const xml = args.xml_content;
+      if (typeof xml !== 'string' || !xml.trim()) {
+        throw new Error('xml_content string is required.');
+      }
+
+      // Strictly validate and uncompile BEFORE creating or modifying any project
+      const decompiled = decompileRbxlxToObjects(xml);
+
+      let targetProject;
+      if (args.merge_into_project_id) {
+        targetProject = storage.getProject(args.merge_into_project_id);
+      } else {
+        const fallbackName = args.source_filename
+          ? String(args.source_filename).replace(/\.(rbxlx|xml)$/i, '')
+          : 'Imported Roblox Place';
+        const name = String(args.project_name || fallbackName).trim() || 'Imported Roblox Place';
+        targetProject = storage.createProject(
+          name,
+          args.project_id,
+          args.description || `Uncompiled from ${args.source_filename || '.rbxlx upload'}`
+        );
+      }
+
+      for (const obj of decompiled.objects) {
+        storage.saveObject(targetProject.id, obj);
+      }
+      for (const asset of decompiled.assets) {
+        storage.addAsset(targetProject.id, asset);
+      }
+
+      const validation = validateProject(storage.listObjects(targetProject.id));
+      storage.updateProjectMetadata(targetProject.id, {
+        lastValidation: {
+          valid: validation.valid,
+          errorCount: validation.errorCount,
+          warningCount: validation.warningCount,
+          infoCount: validation.infoCount,
+          validatedAt: validation.validatedAt,
+          summary: validation.summary,
+        },
+      });
+
+      const finalProject = storage.getProject(targetProject.id);
+      return {
+        success: true,
+        project: finalProject,
+        importedObjectCount: decompiled.objectCount,
+        extractedAssetCount: decompiled.assets.length,
+        xmlValidation: decompiled.validation,
+        projectValidation: validation,
+        merged: Boolean(args.merge_into_project_id),
+      };
     }
 
     case 'object_create': {
@@ -287,7 +481,6 @@ async function executeTool(toolName, args = {}, context = {}) {
       if (!object_data || typeof object_data !== 'object') {
         throw new Error('object_data JSON object is required.');
       }
-      // Verify project exists
       storage.getProject(project_id);
 
       const records = flattenObjectWithChildren(filename, object_data);
@@ -322,7 +515,7 @@ async function executeTool(toolName, args = {}, context = {}) {
       const mergedPayload = {
         ...existing,
         ...updates,
-        id: existing.id, // keep stable ID
+        id: existing.id,
         Properties: {
           ...(existing.Properties || {}),
           ...(updates.Properties || updates.properties || {}),
@@ -341,11 +534,7 @@ async function executeTool(toolName, args = {}, context = {}) {
             : existing.Tags,
       };
 
-      const { record } = normalizeObject(
-        updates.filename || existing.filename,
-        mergedPayload,
-        existing
-      );
+      const { record } = normalizeObject(updates.filename || existing.filename, mergedPayload, existing);
       const saved = storage.saveObject(project_id, record);
       return { success: true, project_id, object: saved };
     }
@@ -355,6 +544,9 @@ async function executeTool(toolName, args = {}, context = {}) {
       if (!identifier) throw new Error('object_id or filename is required.');
       return storage.deleteObject(args.project_id, identifier, Boolean(args.cascade));
     }
+
+    case 'objects_clear':
+      return storage.clearProjectObjects(args.project_id);
 
     case 'object_get': {
       const identifier = args.object_id || args.filename;
@@ -393,11 +585,7 @@ async function executeTool(toolName, args = {}, context = {}) {
             o.id.toLowerCase().includes(q)
         );
       }
-      return {
-        project_id: args.project_id,
-        count: objects.length,
-        objects,
-      };
+      return { project_id: args.project_id, count: objects.length, objects };
     }
 
     case 'project_tree': {
@@ -412,14 +600,19 @@ async function executeTool(toolName, args = {}, context = {}) {
       };
     }
 
+    case 'asset_list':
+      return { project_id: args.project_id, assets: storage.listAssets(args.project_id) };
+
     case 'asset_add': {
       const entry = storage.addAsset(args.project_id, args);
-      return {
-        success: true,
-        project_id: args.project_id,
-        asset: entry,
-      };
+      return { success: true, project_id: args.project_id, asset: entry };
     }
+
+    case 'asset_delete':
+      return storage.deleteAsset(args.project_id, args.asset_id);
+
+    case 'build_delete':
+      return storage.deleteBuildFile(args.project_id, args.filename);
 
     case 'project_validate': {
       const objects = storage.listObjects(args.project_id);
@@ -434,10 +627,7 @@ async function executeTool(toolName, args = {}, context = {}) {
           summary: validation.summary,
         },
       });
-      return {
-        project_id: args.project_id,
-        ...validation,
-      };
+      return { project_id: args.project_id, ...validation };
     }
 
     case 'project_compile': {
@@ -469,8 +659,12 @@ async function executeTool(toolName, args = {}, context = {}) {
         downloadUrl,
       };
 
+      // No cap on saved build history
       const existingBuilds = Array.isArray(project.builds) ? project.builds : [];
-      const nextBuilds = [buildRecord, ...existingBuilds].slice(0, 20);
+      const nextBuilds = [
+        buildRecord,
+        ...existingBuilds.filter((b) => b.filename !== buildRecord.filename),
+      ];
 
       storage.updateProjectMetadata(args.project_id, {
         lastCompiledAt: buildInfo.createdAt,
@@ -497,6 +691,7 @@ async function executeTool(toolName, args = {}, context = {}) {
         objectCount: buildRecord.objectCount,
         orphanCount: buildRecord.orphanCount,
         validation: compiled.validation,
+        storage: storage.mongoSync.getStatus().backend,
         downloadUrl,
         message: `Your Roblox project is ready! Download: ${downloadUrl}`,
       };
@@ -520,6 +715,7 @@ async function executeTool(toolName, args = {}, context = {}) {
         compileStatus: project.lastCompileStatus,
         lastCompiledAt: project.lastCompiledAt,
         lastValidation: project.lastValidation,
+        storage: storage.mongoSync.getStatus(),
         latestBuild: project.latestBuild
           ? {
               ...project.latestBuild,
