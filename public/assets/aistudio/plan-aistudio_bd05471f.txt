@@ -1,0 +1,438 @@
+Project: RBXLX Maker MCP Server
+
+Build a complete MCP server that allows AI models to create Roblox Studio projects (".rbxlx") through structured text commands/files sent to the server.
+
+The server acts as an RBXLX compiler and builder. The AI describes the entire Roblox game using individual object files, sends them to the server, and when everything is complete, tells the server to compile all objects into one valid ".rbxlx" file.
+
+1. Technology Requirements
+
+Use ONLY:
+
+- Node.js
+- HTML
+- JavaScript
+- npm packages
+
+Do not use Python, PHP, Java, Kotlin, C++, or other programming languages.
+
+Use Node.js for the MCP server, file processing, object parsing, and RBXLX compilation.
+
+HTML and JavaScript can be used for an optional web interface.
+
+Use CommonJS ("require" and "module.exports").
+
+2. Main Concept
+
+The AI creates Roblox objects by sending structured object files to the MCP server.
+
+Each file has a filename that identifies its Roblox class.
+
+Examples:
+
+- "baseplate.part"
+- "spawn.part"
+- "house.model"
+- "sword.tool"
+- "script.script"
+- "localscript.localscript"
+- "workspace.folder"
+- "leaderstats.folder"
+- "door.part"
+- "handle.part"
+
+The extension after the filename tells the server what Roblox Instance class to create.
+
+The content of each file describes the object's properties, parent, children, and other information needed to construct it.
+
+Example:
+
+File: "Baseplate.part"
+
+{
+  "Name": "Baseplate",
+  "ClassName": "Part",
+  "Parent": "Workspace",
+  "Properties": {
+    "Anchored": true,
+    "Size": [512, 1, 512],
+    "Position": [0, 0, 0],
+    "Color": [0.35, 0.35, 0.35],
+    "Material": "Concrete",
+    "CanCollide": true,
+    "Transparency": 0
+  }
+}
+
+The server must understand this structure and convert it into a valid Roblox XML Instance.
+
+3. Object Types
+
+Support Roblox Instance classes, including:
+
+- Part
+- MeshPart
+- Model
+- Folder
+- Tool
+- Accessory
+- Humanoid
+- Script
+- LocalScript
+- ModuleScript
+- ScreenGui
+- Frame
+- TextLabel
+- TextButton
+- ImageLabel
+- ImageButton
+- ScrollingFrame
+- UIListLayout
+- UIGridLayout
+- WeldConstraint
+- Motor6D
+- Attachment
+- SpecialMesh
+- Decal
+- SurfaceGui
+- BillboardGui
+- ProximityPrompt
+- ClickDetector
+- SpawnLocation
+- Camera
+- Lighting-related instances
+- Other supported Roblox Instance classes.
+
+The extension system should support class names dynamically rather than relying on a small hardcoded list.
+
+4. Properties and Relationships
+
+Every object must support:
+
+- Name
+- ClassName
+- Parent
+- Properties
+- Attributes
+- Tags
+- Children
+- Object references
+- Unique object IDs
+
+Support Roblox property data types such as:
+
+- String
+- Boolean
+- Number
+- Vector3
+- Vector2
+- Color3
+- CFrame
+- UDim
+- UDim2
+- Enum
+- BrickColor
+- NumberSequence
+- ColorSequence
+- Rect
+- PhysicalProperties
+- Object references
+
+Allow parent references to objects created in other files.
+
+For example:
+
+"House.model"
+
+- Parent: Workspace
+
+"Door.part"
+
+- Parent: House
+
+"Handle.part"
+
+- Parent: Sword
+
+The compiler must resolve all relationships correctly, regardless of the order in which files arrive.
+
+5. Scripts and Source Code
+
+Allow AI to send Roblox Lua source code for:
+
+- Script
+- LocalScript
+- ModuleScript
+
+Example:
+
+"GameManager.script"
+
+{
+  "Name": "GameManager",
+  "ClassName": "Script",
+  "Parent": "ServerScriptService",
+  "Source": "print('Game started!')"
+}
+
+Preserve the complete source code when generating the XML.
+
+Do not execute Roblox Lua code on the Node.js server. The server only stores and converts the source into the appropriate Roblox script object.
+
+6. MCP Tools
+
+Create MCP tools that AI models can use.
+
+Required tools:
+
+project_create
+
+Creates a new Roblox project.
+
+Parameters:
+
+- project_name
+- optional project_id
+
+object_create
+
+Creates a Roblox object from a structured definition.
+
+Parameters:
+
+- project_id
+- filename
+- object_data
+
+object_update
+
+Updates an existing object's properties, parent, source, or other data.
+
+object_delete
+
+Deletes an object from the project.
+
+object_get
+
+Gets an existing object's complete information.
+
+object_list
+
+Lists all objects in the project.
+
+project_tree
+
+Returns the complete Roblox hierarchy.
+
+asset_add
+
+Adds supported assets and asset references to the project.
+
+project_validate
+
+Checks the project for:
+
+- Invalid classes
+- Invalid properties
+- Missing parents
+- Duplicate IDs
+- Broken object references
+- Invalid data types
+- Invalid hierarchy
+- Missing required information
+
+project_compile
+
+Compiles the entire project into one ".rbxlx" file.
+
+Parameters:
+
+- project_id
+- output_filename
+
+project_status
+
+Returns the current project status, object count, and compilation status.
+
+project_download
+
+Returns the download URL for the generated ".rbxlx" file.
+
+7. Compilation System
+
+The compiler is the most important part.
+
+When AI calls "project_compile", the server must:
+
+1. Load every object belonging to the project.
+2. Parse all object definitions.
+3. Resolve parent-child relationships.
+4. Resolve object references.
+5. Validate Roblox classes and properties.
+6. Convert properties into Roblox XML data types.
+7. Generate the correct Roblox XML hierarchy.
+8. Include script source code.
+9. Generate the complete XML document.
+10. Save it as a ".rbxlx" file.
+11. Return its download URL.
+
+The output must be a genuine Roblox XML place file that can be opened by Roblox Studio.
+
+Do not generate a fake ".rbxlx" extension on a JSON file. Generate valid Roblox XML.
+
+8. AI Workflow
+
+The AI must follow this workflow:
+
+Step 1: Create project
+
+Call "project_create".
+
+Step 2: Build the game
+
+Send individual object definitions through "object_create".
+
+Example:
+
+- Baseplate
+- SpawnLocation
+- Buildings
+- Models
+- Tools
+- Scripts
+- GUIs
+- Lighting
+- Other game objects
+
+Step 3: Organize hierarchy
+
+Set correct parents and relationships.
+
+Step 4: Update and validate
+
+Use "object_update" and "project_validate" to fix problems.
+
+Step 5: Finish building
+
+When all objects, scripts, and properties are ready, the AI calls "project_compile".
+
+Step 6: Download
+
+The server returns the generated file's download URL.
+
+The AI must then send the download link directly in the ChatGPT conversation.
+
+Example:
+
+"Your Roblox project is ready! Download: https://your-server.com/downloads/project.rbxlx"
+
+9. MCP Documentation (VERY IMPORTANT)
+
+Create a detailed MCP documentation document that explains exactly how AI models should use this server.
+
+The documentation must include:
+
+- Complete MCP tool descriptions.
+- Every tool's parameters and expected data types.
+- Object file naming conventions.
+- Supported extensions and Roblox classes.
+- Complete object JSON format.
+- Property data type examples.
+- Parent and child relationship rules.
+- How to create Models, Tools, Parts, GUIs, and Scripts.
+- How to write and upload script source code.
+- How to update and delete objects.
+- How to validate a project.
+- How to compile a project.
+- How to retrieve the final download URL.
+- Complete examples of creating a Roblox game.
+- Error handling and troubleshooting.
+- Instructions for AI models to build the entire hierarchy before compiling.
+
+Create an accessible documentation endpoint, such as "/mcp-docs", and preferably "/mcp-docs.json" for machine-readable documentation.
+
+The documentation must be detailed enough that a different AI model can understand how to build a complete Roblox game without needing additional instructions from the server developer.
+
+Important: AI models should be instructed to read the MCP documentation before creating projects.
+
+10. Web Interface
+
+Create an optional professional web interface using HTML, CSS, and JavaScript.
+
+Include:
+
+- Project dashboard
+- Project list
+- Object explorer
+- Roblox hierarchy tree
+- Object property viewer
+- Script source viewer
+- Project validation results
+- Compilation status
+- Download button
+- Object count
+- Project management
+
+Use a modern dark interface.
+
+11. Storage and Project Management
+
+The server must support multiple projects.
+
+Each project must have its own isolated storage.
+
+Store:
+
+- Project metadata
+- Object definitions
+- Script source code
+- Asset references
+- Hierarchy information
+- Compilation results
+
+Projects must persist after server restarts.
+
+Use a reliable Node.js-compatible storage solution. Avoid requiring paid services.
+
+12. Download System
+
+Generated ".rbxlx" files must be downloadable through HTTP.
+
+Requirements:
+
+- Unique filenames
+- Download endpoint
+- Correct MIME type
+- File existence verification
+- Safe project isolation
+- No unauthorized access to other projects
+
+The returned download URL must be accessible to the AI and user.
+
+13. Reliability Requirements
+
+- Support large projects with many objects.
+- Do not lose objects when new objects are uploaded.
+- Do not overwrite unrelated objects.
+- Support updates without rebuilding everything manually.
+- Handle objects arriving in any order.
+- Detect missing parents.
+- Validate references before compilation.
+- Preserve script source code.
+- Produce valid XML escaping.
+- Provide meaningful errors.
+- Avoid memory-heavy processing where possible.
+- Keep the MCP server compatible with standard MCP clients.
+
+14. Final Objective
+
+The goal is to make an AI-powered Roblox Studio project builder.
+
+The AI should be able to describe and construct an entire Roblox game through MCP tools, one object at a time.
+
+The MCP server handles storage, hierarchy, validation, and compilation.
+
+The AI handles game design, object definitions, properties, scripts, and organization.
+
+Once the AI finishes building everything, it sends one compilation command and receives one complete downloadable ".rbxlx" file.
+
+The most important requirement: Make the MCP documentation extremely detailed so any connected AI knows exactly what files and object definitions to send, how to build the hierarchy, and when to compile the final project.

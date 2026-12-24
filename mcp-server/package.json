@@ -1,0 +1,11 @@
+{
+  "name": "rbxlx-maker-mcp-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "main": "index.js",
+  "bin": {
+    "rbxlx-maker-mcp": "stdio.js"
+  },
+  "description": "CommonJS MCP server and compiler for generating valid Roblox Studio .rbxlx place files."
+}

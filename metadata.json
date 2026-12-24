@@ -1,0 +1,6 @@
+{
+  "name": "RBXLX Maker MCP Server",
+  "description": "A Node.js CommonJS MCP server and dark studio interface that compiles structured Roblox object files into valid downloadable .rbxlx place files.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
