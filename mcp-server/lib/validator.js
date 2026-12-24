@@ -246,6 +246,12 @@ function validatePropertyValue(propName, val, className) {
 function validateProject(objects) {
   const issues = [];
   const index = buildLookupIndex(objects);
+  const handleParents = new Set();
+  for (const obj of objects) {
+    if (obj.Name === 'Handle' && obj.Parent) {
+      handleParents.add(obj.Parent);
+    }
+  }
 
   // 1. Duplicate IDs check
   const seenIds = new Set();
@@ -444,11 +450,10 @@ function validateProject(objects) {
     if (obj.ClassName === 'Tool') {
       const requiresHandle = props.RequiresHandle !== false;
       if (requiresHandle) {
-        const hasHandle = objects.some(
-          (child) =>
-            child.Name === 'Handle' &&
-            (child.Parent === obj.id || child.Parent === obj.Name || child.Parent === obj.filename)
-        );
+        const hasHandle =
+          handleParents.has(obj.id) ||
+          handleParents.has(obj.Name) ||
+          (obj.filename && handleParents.has(obj.filename));
         if (!hasHandle) {
           issues.push({
             severity: 'warning',

@@ -187,6 +187,28 @@ async function saveObject(projectId, record) {
   );
 }
 
+async function saveObjectsBulk(projectId, records, batchSize = 500) {
+  if (!Array.isArray(records) || records.length === 0) return null;
+  const pid = String(projectId);
+  return withDb(async (db) => {
+    const col = db.collection('objects');
+    for (let i = 0; i < records.length; i += batchSize) {
+      const slice = records.slice(i, i + batchSize);
+      const ops = slice.map((rec) => {
+        const oid = String(rec.id);
+        return {
+          replaceOne: {
+            filter: { _id: `${pid}::${oid}` },
+            replacement: { _id: `${pid}::${oid}`, projectId: pid, data: rec },
+            upsert: true,
+          },
+        };
+      });
+      await col.bulkWrite(ops, { ordered: false });
+    }
+  });
+}
+
 async function deleteObject(projectId, objectId) {
   const pid = String(projectId);
   const oid = String(objectId);
@@ -371,6 +393,7 @@ module.exports = {
   deleteProjectAll,
   deleteAllProjects,
   saveObject,
+  saveObjectsBulk,
   deleteObject,
   clearProjectObjects,
   saveAssets,

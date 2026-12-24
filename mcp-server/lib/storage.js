@@ -294,6 +294,34 @@ function saveObject(projectId, record) {
   return stored;
 }
 
+async function saveObjectsBulk(projectId, records, onProgress) {
+  const { objectsDir, safeId } = ensureProjectStructure(projectId);
+  if (!Array.isArray(records) || records.length === 0) return [];
+  const storedList = new Array(records.length);
+  const batchSize = 64;
+
+  for (let i = 0; i < records.length; i += batchSize) {
+    const end = Math.min(i + batchSize, records.length);
+    const writes = [];
+    for (let j = i; j < end; j++) {
+      const rec = records[j];
+      const key = makeStorageKey(rec.id);
+      const filePath = resolveSafePath(objectsDir, `${key}.json`);
+      const stored = { ...rec, storageKey: key };
+      storedList[j] = stored;
+      writes.push(fs.promises.writeFile(filePath, JSON.stringify(stored), 'utf8'));
+    }
+    await Promise.all(writes);
+    if (onProgress) onProgress({ saved: end, total: records.length });
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  // Single batched MongoDB sync + single metadata update
+  void mongoSync.saveObjectsBulk(safeId, storedList);
+  updateProjectMetadata(safeId, {});
+  return storedList;
+}
+
 function deleteObject(projectId, identifier, cascade = false) {
   const { objectsDir, safeId } = ensureProjectStructure(projectId);
   const found = findObjectFile(safeId, identifier);
@@ -377,6 +405,46 @@ function addAsset(projectId, asset) {
   void mongoSync.saveAssets(safeId, assets);
   updateProjectMetadata(safeId, {});
   return entry;
+}
+
+function addAssetsBulk(projectId, incomingAssets) {
+  if (!Array.isArray(incomingAssets) || incomingAssets.length === 0) return [];
+  const { assetsPath, safeId } = ensureProjectStructure(projectId);
+  const assets = readJsonSafe(assetsPath, []);
+  const byId = new Map(assets.map((a, idx) => [a.id, idx]));
+  const added = [];
+  const now = new Date().toISOString();
+
+  for (const asset of incomingAssets) {
+    const id = asset.id || `asset_${crypto.randomBytes(4).toString('hex')}`;
+    const entry = {
+      id,
+      name: String(asset.name || id).trim(),
+      asset_type: String(asset.asset_type || 'other').toLowerCase(),
+      asset_id: String(asset.asset_id || '').trim(),
+      url: String(asset.url || '').trim(),
+      description: String(asset.description || '').trim(),
+      metadata: asset.metadata && typeof asset.metadata === 'object' ? asset.metadata : {},
+      createdAt: now,
+    };
+    if (entry.asset_id && /^\d+$/.test(entry.asset_id) && !entry.url) {
+      entry.url = `rbxassetid://${entry.asset_id}`;
+    } else if (!entry.url && entry.asset_id) {
+      entry.url = entry.asset_id;
+    }
+    if (byId.has(entry.id)) {
+      assets[byId.get(entry.id)] = entry;
+    } else {
+      byId.set(entry.id, assets.length);
+      assets.push(entry);
+    }
+    added.push(entry);
+  }
+
+  atomicWriteJson(assetsPath, assets);
+  void mongoSync.saveAssets(safeId, assets);
+  updateProjectMetadata(safeId, {});
+  return added;
 }
 
 function deleteAsset(projectId, assetId) {
@@ -463,10 +531,12 @@ module.exports = {
   listObjects,
   getObject,
   saveObject,
+  saveObjectsBulk,
   deleteObject,
   clearProjectObjects,
   listAssets,
   addAsset,
+  addAssetsBulk,
   deleteAsset,
   saveBuildFile,
   getBuildFilePath,

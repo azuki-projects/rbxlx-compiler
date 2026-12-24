@@ -11,7 +11,7 @@ const {
   PROPERTY_ENUM_MAP,
   BRICK_COLOR_BY_NUMBER,
 } = require('./constants');
-const { validateRobloxXml } = require('./xmlValidator');
+const { validateRobloxXml, streamParseRobloxXmlFile } = require('./xmlValidator');
 const { normalizeObject } = require('./parser');
 
 // Build reverse Enum lookup: enumType -> { tokenInt: itemName }
@@ -639,8 +639,482 @@ function decompileRbxlxToObjects(rawXml, options = {}) {
   };
 }
 
+const KNOWN_STREAM_PROP_TAGS = new Set([
+  'string', 'bool', 'int', 'int64', 'float', 'double', 'token',
+  'Vector3', 'Vector2', 'Vector3int16', 'Vector2int16',
+  'Color3', 'Color3uint8', 'CoordinateFrame', 'OptionalCoordinateFrame',
+  'UDim', 'UDim2', 'Rect2D', 'PhysicalProperties',
+  'NumberSequence', 'ColorSequence', 'NumberRange', 'Ref', 'Content',
+  'ProtectedString', 'BinaryString', 'SharedString', 'UniqueId',
+  'Font', 'BrickColor', 'Faces', 'Axes', 'Ray',
+  'SecurityCapabilities', 'NetAssetRef',
+]);
+
+/**
+ * Single-pass constant-memory streaming validator + decompiler for large .rbxlx / .xml files.
+ * Validates strict XML syntax & Roblox schema (including strict <token> vs <string> checks)
+ * while decompiling each <Item> immediately on </Properties> so AST memory stays minimal.
+ */
+async function decompileRbxlxFileToObjects(filePath, options = {}) {
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+  const maxErrors = 50;
+  const maxWarnings = 100;
+
+  const errors = [];
+  const warnings = [];
+  let errorCount = 0;
+  let warningCount = 0;
+  function addError(err) {
+    errorCount++;
+    if (errors.length < maxErrors) errors.push(err);
+  }
+  function addWarning(warn) {
+    warningCount++;
+    if (warnings.length < maxWarnings) warnings.push(warn);
+  }
+
+  const classBreakdown = {};
+  const services = [];
+  const referents = new Set();
+  let duplicateReferentCount = 0;
+  let itemCount = 0;
+  let scriptCount = 0;
+  let rootTag = null;
+  let version = null;
+
+  const objects = [];
+  const referentToId = new Map();
+  const usedIds = new Set();
+  const discoveredAssets = [];
+  const seenAssetUrls = new Set();
+  const coreServiceSet = new Set([...CORE_SERVICES, ...STARTER_PLAYER_SUBSERVICES]);
+
+  function makeUniqueId(baseName, referent) {
+    const clean =
+      String(baseName || 'obj')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 40) || 'obj';
+    const refSuffix = referent
+      ? referent.replace(/[^a-zA-Z0-9]/g, '').slice(-8).toLowerCase()
+      : crypto.randomBytes(3).toString('hex');
+    let candidate = `imp_${clean}_${refSuffix}`;
+    let counter = 2;
+    while (usedIds.has(candidate)) {
+      candidate = `imp_${clean}_${refSuffix}_${counter++}`;
+    }
+    usedIds.add(candidate);
+    return candidate;
+  }
+
+  // Stack of open <Item> frames: { className, referent, depth, parentRef, id, finalized }
+  const itemStack = [];
+  let inProperties = false;
+  // Stack of nodes inside the active <Properties> element (only one Item's properties held in RAM at once)
+  let propNodeStack = [];
+  let activePropsList = null;
+
+  function finalizeItemProperties(frame, propsList) {
+    if (frame.finalized) return;
+    frame.finalized = true;
+
+    const className = frame.className || 'Folder';
+    const referent = frame.referent || null;
+    const properties = {};
+    const pendingRefs = {};
+    let name = className;
+    let source;
+    let attributes = {};
+    let tags = [];
+
+    if (propsList && propsList.length > 0) {
+      for (const propNode of propsList) {
+        const pName = propNode.attrs.name || '';
+        const tag = propNode.tag;
+
+        // Schema validation checks
+        if (!KNOWN_STREAM_PROP_TAGS.has(tag)) {
+          addWarning({
+            severity: 'warning',
+            code: 'unknown_property_tag',
+            line: propNode.line || 1,
+            column: propNode.col || 1,
+            message: `Unrecognized property element <${tag} name="${pName}">; preserved as string fallback.`,
+          });
+        } else if (tag === 'token') {
+          const tokenText = (propNode.text || '').trim();
+          if (!/^-?\d+$/.test(tokenText)) {
+            addError({
+              severity: 'error',
+              code: 'invalid_token_value',
+              line: propNode.line || 1,
+              column: propNode.col || 1,
+              property: pName,
+              message: `<token name="${pName}"> must contain an integer Enum value, found "${tokenText}".`,
+            });
+          } else {
+            const enumType = PROPERTY_ENUM_MAP[pName];
+            if (enumType && ENUMS[enumType]) {
+              const numVal = parseInt(tokenText, 10);
+              if (!Object.values(ENUMS[enumType]).includes(numVal)) {
+                addWarning({
+                  severity: 'warning',
+                  code: 'unknown_enum_token_value',
+                  line: propNode.line || 1,
+                  column: propNode.col || 1,
+                  property: pName,
+                  message: `<token name="${pName}">${numVal}</token> is not a known Enum.${enumType} integer value.`,
+                });
+              }
+            }
+          }
+        } else if (
+          PROPERTY_ENUM_MAP[pName] &&
+          (tag === 'string' || tag === 'float' || tag === 'double' || tag === 'int' || tag === 'int64')
+        ) {
+          addError({
+            severity: 'error',
+            code: 'enum_wrong_xml_tag',
+            line: propNode.line || 1,
+            column: propNode.col || 1,
+            property: pName,
+            message: `Enum property "${pName}" (Enum.${PROPERTY_ENUM_MAP[pName]}) must use <token name="${pName}">integer</token>, not <${tag}>.`,
+          });
+        }
+
+        // Skip decompiling once validation errors have occurred (still finish validating)
+        if (errorCount > 0) continue;
+
+        if (pName === 'Name' && tag === 'string') {
+          name = (propNode.text || '').trim() || className;
+          continue;
+        }
+        if (pName === 'Tags' && tag === 'BinaryString') {
+          tags = decodeTagsBinary(propNode.text);
+          continue;
+        }
+        if (pName === 'AttributesSerialize' && tag === 'BinaryString') {
+          attributes = decodeAttributesBinary(propNode.text);
+          continue;
+        }
+        if (pName === 'UniqueId' || pName === 'SourceAssetId' || pName === 'HistoryId') {
+          continue;
+        }
+
+        const decoded = decodePropertyNode(propNode, className);
+        if (!decoded.name || decoded.special) continue;
+
+        if (decoded.isRef) {
+          if (decoded.value) pendingRefs[decoded.name] = decoded.value;
+          continue;
+        }
+
+        if (decoded.name === 'Source' && SCRIPT_CLASSES.has(className)) {
+          source = decoded.value;
+          continue;
+        }
+
+        if (
+          typeof decoded.value === 'string' &&
+          decoded.value.startsWith('rbxassetid://') &&
+          !seenAssetUrls.has(decoded.value)
+        ) {
+          seenAssetUrls.add(decoded.value);
+          discoveredAssets.push({
+            name: `${name} ${decoded.name}`,
+            asset_type:
+              decoded.name === 'SoundId'
+                ? 'audio'
+                : decoded.name === 'MeshId'
+                  ? 'mesh'
+                  : decoded.name === 'AnimationId'
+                    ? 'animation'
+                    : 'image',
+            asset_id: decoded.value.replace('rbxassetid://', ''),
+            url: decoded.value,
+            description: `Extracted from ${name}.${className.toLowerCase()}`,
+          });
+        }
+
+        properties[decoded.name] = decoded.value;
+      }
+    }
+
+    const isCoreService =
+      (frame.depth === 1 && coreServiceSet.has(className)) ||
+      (frame.depth === 2 && frame.parentRef === 'StarterPlayer' && STARTER_PLAYER_SUBSERVICES.includes(className));
+
+    if (isCoreService) {
+      frame.id = className;
+      if (referent) referentToId.set(referent, className);
+      if (
+        errorCount === 0 &&
+        (Object.keys(properties).length > 0 ||
+          Object.keys(attributes).length > 0 ||
+          tags.length > 0 ||
+          Object.keys(pendingRefs).length > 0)
+      ) {
+        const svcId = makeUniqueId(className, referent);
+        const { record } = normalizeObject(`${className}.${className.toLowerCase()}`, {
+          id: svcId,
+          Name: className,
+          ClassName: className,
+          Parent: frame.depth === 2 ? 'StarterPlayer' : 'DataModel',
+          Properties: properties,
+          Attributes: attributes,
+          Tags: tags,
+          ObjectReferences: pendingRefs,
+        });
+        objects.push(record);
+      }
+      return;
+    }
+
+    const objId = frame.id || makeUniqueId(name, referent);
+    frame.id = objId;
+    if (referent) referentToId.set(referent, objId);
+
+    if (errorCount > 0) return;
+
+    const filename = `${name.replace(/[^a-zA-Z0-9._-]+/g, '_')}.${className.toLowerCase()}`;
+    const payload = {
+      id: objId,
+      Name: name,
+      ClassName: className,
+      Parent: frame.parentRef || 'Workspace',
+      Properties: properties,
+      Attributes: attributes,
+      Tags: tags,
+      ObjectReferences: pendingRefs,
+    };
+    if (SCRIPT_CLASSES.has(className)) {
+      payload.Source = source !== undefined ? source : '';
+    }
+
+    const { record } = normalizeObject(filename, payload);
+    objects.push(record);
+  }
+
+  const parseResult = await streamParseRobloxXmlFile(
+    filePath,
+    {
+      onOpenElement(tag, attrs, line, col, selfClosing) {
+        if (!rootTag) {
+          rootTag = tag;
+          version = attrs.version || null;
+          if (tag !== 'roblox') {
+            addError({
+              severity: 'error',
+              code: 'invalid_root_element',
+              line,
+              column: col,
+              message: `Root element must be <roblox>, found <${tag}>.`,
+            });
+          } else if (version && version !== '4') {
+            addWarning({
+              severity: 'warning',
+              code: 'unexpected_version',
+              line: 1,
+              column: 1,
+              message: `Expected Roblox XML version="4", found version="${version}". Will attempt to uncompile anyway.`,
+            });
+          }
+          return;
+        }
+
+        if (inProperties) {
+          const node = { tag, attrs, children: [], textParts: [], text: '', line, col };
+          if (propNodeStack.length === 0) {
+            activePropsList.push(node);
+          } else {
+            propNodeStack[propNodeStack.length - 1].children.push(node);
+          }
+          if (!selfClosing) {
+            propNodeStack.push(node);
+          }
+          return;
+        }
+
+        if (tag === 'Item') {
+          const parentFrame = itemStack.length > 0 ? itemStack[itemStack.length - 1] : null;
+          if (parentFrame && !parentFrame.finalized) {
+            // Child <Item> appeared before parent's <Properties> (rare); allocate parent ID now
+            const fallbackId =
+              parentFrame.depth === 1 && coreServiceSet.has(parentFrame.className)
+                ? parentFrame.className
+                : makeUniqueId(parentFrame.className, parentFrame.referent);
+            parentFrame.id = fallbackId;
+            if (parentFrame.referent) referentToId.set(parentFrame.referent, fallbackId);
+          }
+          const depth = itemStack.length + 1;
+          const className = attrs.class;
+          const referent = attrs.referent || null;
+          itemCount++;
+
+          if (!className || !/^[A-Za-z][A-Za-z0-9_]*$/.test(className)) {
+            addError({
+              severity: 'error',
+              code: 'invalid_item_class',
+              line,
+              column: col,
+              message: `<Item> has missing or invalid class attribute "${className || ''}".`,
+            });
+          } else {
+            classBreakdown[className] = (classBreakdown[className] || 0) + 1;
+            if (depth === 1) services.push(className);
+            if (className === 'Script' || className === 'LocalScript' || className === 'ModuleScript') {
+              scriptCount++;
+            }
+          }
+
+          if (referent) {
+            if (referents.has(referent)) {
+              duplicateReferentCount++;
+              addWarning({
+                severity: 'warning',
+                code: 'duplicate_referent',
+                line,
+                column: 1,
+                message: `Duplicate referent "${referent}" detected; a unique ID will be generated during uncompile.`,
+              });
+            } else {
+              referents.add(referent);
+            }
+          }
+
+          itemStack.push({
+            className: className || 'Folder',
+            referent,
+            depth,
+            parentRef: parentFrame ? parentFrame.id || parentFrame.className : null,
+            id: null,
+            finalized: false,
+          });
+          return;
+        }
+
+        if (tag === 'Properties' && itemStack.length > 0 && !selfClosing) {
+          inProperties = true;
+          propNodeStack = [];
+          activePropsList = [];
+        }
+      },
+
+      onText(chunk) {
+        if (inProperties && propNodeStack.length > 0) {
+          propNodeStack[propNodeStack.length - 1].textParts.push(chunk);
+        }
+      },
+
+      onCloseElement(tag) {
+        if (inProperties) {
+          if (propNodeStack.length > 0) {
+            const top = propNodeStack.pop();
+            top.text = top.textParts.length === 1 ? top.textParts[0] : top.textParts.join('');
+            delete top.textParts;
+          } else if (tag === 'Properties') {
+            const frame = itemStack[itemStack.length - 1];
+            if (frame) {
+              finalizeItemProperties(frame, activePropsList);
+            }
+            inProperties = false;
+            activePropsList = null;
+            propNodeStack = [];
+          }
+          return;
+        }
+
+        if (tag === 'Item' && itemStack.length > 0) {
+          const frame = itemStack.pop();
+          if (!frame.finalized) {
+            finalizeItemProperties(frame, null);
+          }
+        }
+      },
+    },
+    (p) => {
+      if (onProgress) {
+        onProgress({
+          bytesRead: p.bytesRead,
+          totalBytes: p.totalBytes,
+          itemCount,
+          objectCount: objects.length,
+        });
+      }
+    }
+  );
+
+  for (const e of parseResult.errors) {
+    addError(e);
+  }
+  if (!parseResult.valid && errorCount === 0) {
+    addError({ severity: 'error', code: 'malformed_xml', line: 1, column: 1, message: 'Malformed XML.' });
+  }
+  if (errorCount === 0 && itemCount === 0) {
+    addError({
+      severity: 'error',
+      code: 'no_instances',
+      line: 1,
+      column: 1,
+      message: 'Valid <roblox> wrapper found, but it contains zero <Item> instances.',
+    });
+  }
+
+  const validation = {
+    valid: errorCount === 0,
+    errorCount,
+    warningCount,
+    errors,
+    warnings,
+    stats: {
+      byteLength: parseResult.byteLength,
+      elementCount: parseResult.elementCount,
+      itemCount,
+      scriptCount,
+      services,
+      classBreakdown,
+      version,
+      referentCount: referents.size,
+      duplicateReferentCount,
+    },
+  };
+
+  if (!validation.valid) {
+    const err = new Error(
+      `XML validation failed with ${validation.errorCount} error(s): ${validation.errors[0].message}`
+    );
+    err.statusCode = 422;
+    err.validation = validation;
+    throw err;
+  }
+
+  // Second pass: resolve RBX... referent targets back to uncompiled object IDs
+  for (const obj of objects) {
+    if (!obj.ObjectReferences) continue;
+    const resolvedRefs = {};
+    for (const [k, rawTarget] of Object.entries(obj.ObjectReferences)) {
+      if (referentToId.has(rawTarget)) {
+        resolvedRefs[k] = referentToId.get(rawTarget);
+      } else if (ALL_SERVICES.has(rawTarget)) {
+        resolvedRefs[k] = rawTarget;
+      }
+    }
+    obj.ObjectReferences = resolvedRefs;
+  }
+
+  return {
+    valid: true,
+    validation,
+    objectCount: objects.length,
+    objects,
+    assets: discoveredAssets,
+  };
+}
+
 module.exports = {
   decompileRbxlxToObjects,
+  decompileRbxlxFileToObjects,
   decodeTagsBinary,
   decodeAttributesBinary,
   matrixToEulerDeg,

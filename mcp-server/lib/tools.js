@@ -483,14 +483,16 @@ async function executeTool(toolName, args = {}, context = {}) {
         );
       }
 
-      for (const obj of decompiled.objects) {
-        storage.saveObject(targetProject.id, obj);
-      }
-      for (const asset of decompiled.assets) {
-        storage.addAsset(targetProject.id, asset);
-      }
+      const existingObjects = args.merge_into_project_id
+        ? storage.listObjects(targetProject.id)
+        : [];
+      await storage.saveObjectsBulk(targetProject.id, decompiled.objects);
+      storage.addAssetsBulk(targetProject.id, decompiled.assets);
 
-      const validation = validateProject(storage.listObjects(targetProject.id));
+      const allObjects = args.merge_into_project_id
+        ? [...existingObjects, ...decompiled.objects]
+        : decompiled.objects;
+      const validation = validateProject(allObjects);
       storage.updateProjectMetadata(targetProject.id, {
         lastValidation: {
           valid: validation.valid,
@@ -509,7 +511,10 @@ async function executeTool(toolName, args = {}, context = {}) {
         importedObjectCount: decompiled.objectCount,
         extractedAssetCount: decompiled.assets.length,
         xmlValidation: decompiled.validation,
-        projectValidation: validation,
+        projectValidation: {
+          ...validation,
+          issues: validation.issues.slice(0, 100),
+        },
         merged: Boolean(args.merge_into_project_id),
       };
     }

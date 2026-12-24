@@ -7,7 +7,7 @@ const crypto = require('crypto');
 require('dotenv').config();
 
 const mcp = require('./mcp-server/index.js');
-const { storage, mongoSync, tools, docs, mcpProtocol, seed, constants } = mcp;
+const { storage, mongoSync, tools, docs, mcpProtocol, seed, constants, decompiler, xmlValidator, validator } = mcp;
 
 const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
@@ -274,6 +274,314 @@ async function startServer() {
     } catch (err) {
       sendError(res, err);
     }
+  });
+
+  // --- Chunked Streaming Upload Manager (handles 51MB–500MB+ without proxy 502/32MB limits) ---
+  const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MiB chunks (safely under Cloud Run 32 MiB limit)
+  const UPLOAD_TTL_MS = 30 * 60 * 1000;
+  const uploadDir = path.join(storage.getBaseDir(), '_uploads');
+  const uploadSessions = new Map();
+
+  function ensureUploadDir() {
+    fs.mkdirSync(uploadDir, { recursive: true });
+  }
+
+  function cleanupUploadFiles(session) {
+    if (!session) return;
+    for (const p of [session.filePath, session.fixedPath]) {
+      if (p) {
+        try {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+    session.fixedPath = null;
+  }
+
+  function sweepExpiredUploads() {
+    const now = Date.now();
+    for (const [id, session] of uploadSessions.entries()) {
+      if (now - session.updatedAt > UPLOAD_TTL_MS && session.status !== 'processing') {
+        cleanupUploadFiles(session);
+        uploadSessions.delete(id);
+      }
+    }
+  }
+  const sweepTimer = setInterval(sweepExpiredUploads, 5 * 60 * 1000);
+  if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
+
+  function serializeUploadSession(s) {
+    return {
+      uploadId: s.uploadId,
+      filename: s.filename,
+      status: s.status,
+      phase: s.phase,
+      percent: s.percent,
+      bytesRead: s.bytesRead,
+      totalBytes: s.totalBytes,
+      receivedBytes: s.receivedBytes,
+      itemCount: s.itemCount,
+      objectCount: s.objectCount,
+      savedCount: s.savedCount,
+      savedTotal: s.savedTotal,
+      error: s.error,
+      validation: s.validation,
+      result: s.result,
+    };
+  }
+
+  async function processUploadSession(session, opts) {
+    try {
+      session.status = 'processing';
+      session.error = null;
+      session.validation = null;
+      session.result = null;
+      session.updatedAt = Date.now();
+
+      let targetXmlPath = session.filePath;
+      const autoFixTokens = Boolean(opts.auto_fix_tokens);
+
+      if (autoFixTokens) {
+        session.phase = 'fixing_tokens';
+        session.percent = 0;
+        const fixedPath = path.join(uploadDir, `${session.uploadId}.fixed.rbxlx`);
+        session.fixedPath = fixedPath;
+        await xmlValidator.fixEnumTagsToTokensFile(session.filePath, fixedPath, (p) => {
+          session.bytesRead = p.bytesRead;
+          session.totalBytes = p.totalBytes || session.totalBytes;
+          session.percent = session.totalBytes > 0 ? Math.min(99, Math.round((p.bytesRead / session.totalBytes) * 100)) : 0;
+          session.updatedAt = Date.now();
+        });
+        targetXmlPath = fixedPath;
+      }
+
+      session.phase = 'validating_uncompiling';
+      session.bytesRead = 0;
+      session.percent = 0;
+      session.itemCount = 0;
+      session.objectCount = 0;
+      session.updatedAt = Date.now();
+
+      const decompiled = await decompiler.decompileRbxlxFileToObjects(targetXmlPath, {
+        onProgress(p) {
+          session.bytesRead = p.bytesRead;
+          session.totalBytes = p.totalBytes || session.totalBytes;
+          session.itemCount = p.itemCount || 0;
+          session.objectCount = p.objectCount || 0;
+          session.percent = session.totalBytes > 0 ? Math.min(99, Math.round((p.bytesRead / session.totalBytes) * 100)) : 0;
+          session.updatedAt = Date.now();
+        },
+      });
+
+      session.phase = 'saving';
+      session.percent = 0;
+      session.savedCount = 0;
+      session.savedTotal = decompiled.objects.length;
+      session.objectCount = decompiled.objects.length;
+      session.updatedAt = Date.now();
+
+      const mergeProjectId = opts.merge_into_project_id || session.merge_into_project_id;
+      let targetProject;
+      if (mergeProjectId) {
+        targetProject = storage.getProject(mergeProjectId);
+      } else {
+        const fallbackName = session.filename
+          ? String(session.filename).replace(/\.(rbxlx|xml)$/i, '')
+          : 'Imported Roblox Place';
+        const name = String(opts.project_name || session.project_name || fallbackName).trim() || 'Imported Roblox Place';
+        targetProject = storage.createProject(
+          name,
+          opts.project_id || session.project_id,
+          opts.description || session.description || `Uncompiled from ${session.filename || '.rbxlx upload'}`
+        );
+      }
+
+      const existingObjects = mergeProjectId ? storage.listObjects(targetProject.id) : [];
+      await storage.saveObjectsBulk(targetProject.id, decompiled.objects, (p) => {
+        session.savedCount = p.saved;
+        session.savedTotal = p.total;
+        session.percent = p.total > 0 ? Math.min(99, Math.round((p.saved / p.total) * 100)) : 100;
+        session.updatedAt = Date.now();
+      });
+      storage.addAssetsBulk(targetProject.id, decompiled.assets);
+
+      const allObjects = mergeProjectId ? [...existingObjects, ...decompiled.objects] : decompiled.objects;
+      const projectValidation = validator.validateProject(allObjects);
+      storage.updateProjectMetadata(targetProject.id, {
+        lastValidation: {
+          valid: projectValidation.valid,
+          errorCount: projectValidation.errorCount,
+          warningCount: projectValidation.warningCount,
+          infoCount: projectValidation.infoCount,
+          validatedAt: projectValidation.validatedAt,
+          summary: projectValidation.summary,
+        },
+      });
+
+      const finalProject = storage.getProject(targetProject.id);
+      session.status = 'completed';
+      session.phase = 'completed';
+      session.percent = 100;
+      session.updatedAt = Date.now();
+      session.result = {
+        success: true,
+        project: finalProject,
+        importedObjectCount: decompiled.objectCount,
+        extractedAssetCount: decompiled.assets.length,
+        xmlValidation: decompiled.validation,
+        projectValidation: {
+          ...projectValidation,
+          issues: projectValidation.issues.slice(0, 100),
+        },
+        merged: Boolean(mergeProjectId),
+      };
+
+      // Release large temp files immediately after successful import
+      cleanupUploadFiles(session);
+      setTimeout(() => uploadSessions.delete(session.uploadId), 5 * 60 * 1000).unref?.();
+    } catch (err) {
+      session.updatedAt = Date.now();
+      if (err && err.statusCode === 422 && err.validation) {
+        session.status = 'validation_failed';
+        session.phase = 'validation_failed';
+        session.error = err.message;
+        session.validation = err.validation;
+        // Keep session.filePath alive briefly so "Convert string → token & Uncompile" works without re-uploading
+        if (session.fixedPath) {
+          try {
+            if (fs.existsSync(session.fixedPath)) fs.unlinkSync(session.fixedPath);
+          } catch {}
+          session.fixedPath = null;
+        }
+      } else {
+        session.status = 'failed';
+        session.phase = 'failed';
+        session.error = (err && err.message) || 'Failed to validate or uncompile uploaded file.';
+        cleanupUploadFiles(session);
+      }
+    }
+  }
+
+  app.post('/api/uploads/init', (req, res) => {
+    try {
+      ensureUploadDir();
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const uploadId = crypto.randomBytes(12).toString('hex');
+      const filename = String(body.filename || 'upload.rbxlx').replace(/[/\\]/g, '_');
+      const totalBytes = Math.max(0, Number(body.totalBytes) || 0);
+      const filePath = path.join(uploadDir, `${uploadId}.rbxlx`);
+      fs.writeFileSync(filePath, '');
+
+      const session = {
+        uploadId,
+        filename,
+        filePath,
+        fixedPath: null,
+        totalBytes,
+        receivedBytes: 0,
+        bytesRead: 0,
+        status: 'uploading',
+        phase: 'uploading',
+        percent: 0,
+        itemCount: 0,
+        objectCount: 0,
+        savedCount: 0,
+        savedTotal: 0,
+        error: null,
+        validation: null,
+        result: null,
+        project_name: body.project_name || null,
+        project_id: body.project_id || null,
+        merge_into_project_id: body.merge_into_project_id || null,
+        description: body.description || null,
+        updatedAt: Date.now(),
+      };
+      uploadSessions.set(uploadId, session);
+      res.status(201).json({ uploadId, chunkSize: CHUNK_SIZE_BYTES });
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
+  app.post(
+    '/api/uploads/:uploadId/chunk',
+    express.raw({ type: ['application/octet-stream', 'application/xml', 'text/xml'], limit: '16mb' }),
+    async (req, res) => {
+      try {
+        const session = uploadSessions.get(req.params.uploadId);
+        if (!session) {
+          return res.status(404).json({ error: 'Upload session not found or expired.' });
+        }
+        if (session.status !== 'uploading') {
+          return res.status(409).json({ error: 'Upload session is no longer accepting chunks.' });
+        }
+        const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+        const offsetParam = req.query.offset;
+        const fh = await fs.promises.open(session.filePath, 'r+');
+        try {
+          const writePos = offsetParam !== undefined ? Math.max(0, Number(offsetParam) || 0) : session.receivedBytes;
+          await fh.write(chunk, 0, chunk.length, writePos);
+          const nextEnd = writePos + chunk.length;
+          if (nextEnd > session.receivedBytes) session.receivedBytes = nextEnd;
+        } finally {
+          await fh.close();
+        }
+        session.updatedAt = Date.now();
+        res.json({ ok: true, receivedBytes: session.receivedBytes, totalBytes: session.totalBytes });
+      } catch (err) {
+        sendError(res, err);
+      }
+    }
+  );
+
+  app.post('/api/uploads/:uploadId/complete', (req, res) => {
+    const session = uploadSessions.get(req.params.uploadId);
+    if (!session) {
+      return res.status(404).json({ error: 'Upload session not found or expired.' });
+    }
+    if (session.status === 'processing') {
+      return res.status(202).json(serializeUploadSession(session));
+    }
+    if (!fs.existsSync(session.filePath)) {
+      return res.status(410).json({ error: 'Uploaded file is no longer available. Please upload again.' });
+    }
+    const opts = req.body && typeof req.body === 'object' ? req.body : {};
+    if (opts.project_name !== undefined) session.project_name = opts.project_name;
+    if (opts.project_id !== undefined) session.project_id = opts.project_id;
+    if (opts.merge_into_project_id !== undefined) session.merge_into_project_id = opts.merge_into_project_id;
+
+    // Update totalBytes from actual file on disk
+    try {
+      session.totalBytes = fs.statSync(session.filePath).size;
+    } catch {}
+
+    session.status = 'processing';
+    session.phase = opts.auto_fix_tokens ? 'fixing_tokens' : 'validating_uncompiling';
+    session.percent = 0;
+    session.updatedAt = Date.now();
+
+    void processUploadSession(session, opts);
+    return res.status(202).json(serializeUploadSession(session));
+  });
+
+  app.get('/api/uploads/:uploadId/status', (req, res) => {
+    const session = uploadSessions.get(req.params.uploadId);
+    if (!session) {
+      return res.status(404).json({ error: 'Upload session not found or expired.' });
+    }
+    return res.json(serializeUploadSession(session));
+  });
+
+  app.delete('/api/uploads/:uploadId', (req, res) => {
+    const session = uploadSessions.get(req.params.uploadId);
+    if (!session) {
+      return res.json({ deleted: true });
+    }
+    cleanupUploadFiles(session);
+    uploadSessions.delete(req.params.uploadId);
+    return res.json({ deleted: true });
   });
 
   // --- Studio REST API: Projects ---

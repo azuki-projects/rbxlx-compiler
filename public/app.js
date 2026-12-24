@@ -516,6 +516,9 @@
     let mode = 'new';
     let selectedFile = null;
     let activeXhr = null;
+    let pollTimer = null;
+    let currentUploadId = null;
+    let canceled = false;
 
     const projectOptions = state.projects
       .map(
@@ -536,7 +539,7 @@
             <button type="button" id="imp-mode-new" class="active">New Project</button>
             <button type="button" id="imp-mode-merge"${state.projects.length === 0 ? ' disabled' : ''}>Merge into Existing</button>
           </div>
-          <span class="subtle" style="font-size:12px;">Streams directly — no XML preview freeze on large files.</span>
+          <span class="subtle" style="font-size:12px;">Chunked upload — supports 50–500 MB+ files safely.</span>
         </div>
 
         <div id="imp-dropzone" class="dropzone" tabindex="0">
@@ -639,10 +642,28 @@
     const stepValidate = document.getElementById('imp-step-validate');
     const stepUncompile = document.getElementById('imp-step-uncompile');
 
+    function stopPolling() {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function discardUploadSession(uploadId) {
+      if (!uploadId) return;
+      fetch(`/api/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }).catch(() => {});
+    }
+
     function safeClose() {
+      canceled = true;
+      stopPolling();
       if (activeXhr) {
         activeXhr.abort();
         activeXhr = null;
+      }
+      if (currentUploadId) {
+        discardUploadSession(currentUploadId);
+        currentUploadId = null;
       }
       closeModal();
     }
@@ -651,9 +672,15 @@
     cancelBtn.onclick = safeClose;
 
     abortBtn.onclick = () => {
+      canceled = true;
+      stopPolling();
       if (activeXhr) {
         activeXhr.abort();
         activeXhr = null;
+      }
+      if (currentUploadId) {
+        discardUploadSession(currentUploadId);
+        currentUploadId = null;
       }
       showFormView();
       errEl.textContent = 'Upload canceled.';
@@ -681,16 +708,6 @@
       abortBtn.disabled = false;
     }
 
-    function setServerProcessingStage() {
-      stageTitle.textContent = 'Validating & uncompiling...';
-      percentEl.textContent = '100%';
-      barEl.classList.add('indeterminate');
-      stepUpload.className = 'upload-step done';
-      stepValidate.className = 'upload-step active';
-      stepUncompile.className = 'upload-step active';
-      abortBtn.disabled = true;
-    }
-
     function clearErrors() {
       valContainer.innerHTML = '';
       errEl.classList.add('hidden');
@@ -712,6 +729,10 @@
 
     function selectFile(file) {
       if (!file) return;
+      if (currentUploadId) {
+        discardUploadSession(currentUploadId);
+        currentUploadId = null;
+      }
       selectedFile = file;
       fileNameEl.textContent = file.name || 'upload.rbxlx';
       fileSizeEl.textContent = formatBytes(file.size);
@@ -725,6 +746,10 @@
     }
 
     fileClearBtn.onclick = () => {
+      if (currentUploadId) {
+        discardUploadSession(currentUploadId);
+        currentUploadId = null;
+      }
       selectedFile = null;
       fileInput.value = '';
       fileSummary.classList.add('hidden');
@@ -756,64 +781,123 @@
       if (fileInput.files && fileInput.files[0]) selectFile(fileInput.files[0]);
     };
 
-    function startUpload(autoFixTokens) {
-      if (!selectedFile) {
-        errEl.textContent = 'Select a .rbxlx or .xml file first.';
-        errEl.classList.remove('hidden');
-        return;
-      }
-
-      clearErrors();
-      showProgressView(selectedFile);
-
-      const params = new URLSearchParams();
-      params.set('filename', selectedFile.name || 'upload.rbxlx');
-      if (autoFixTokens) params.set('auto_fix_tokens', 'true');
-
-      let endpoint = '';
+    function buildImportMeta() {
       if (mode === 'merge') {
-        const targetId = targetSelect.value;
-        endpoint = `/api/projects/${encodeURIComponent(targetId)}/import-xml?${params.toString()}`;
-      } else {
-        if (nameInput.value.trim()) params.set('project_name', nameInput.value.trim());
-        if (idInput.value.trim()) params.set('project_id', idInput.value.trim());
-        endpoint = `/api/projects/import-xml?${params.toString()}`;
+        return {
+          merge_into_project_id: targetSelect.value,
+        };
       }
-
-      const xhr = new XMLHttpRequest();
-      activeXhr = xhr;
-      xhr.open('POST', endpoint, true);
-      xhr.setRequestHeader('Content-Type', 'application/xml');
-
-      xhr.upload.onprogress = (e) => {
-        if (!e.lengthComputable) return;
-        const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
-        percentEl.textContent = `${pct}%`;
-        barEl.style.width = `${pct}%`;
-        bytesEl.textContent = `${formatBytes(e.loaded)} / ${formatBytes(e.total)}`;
-        if (pct >= 100) {
-          setServerProcessingStage();
-        }
+      return {
+        project_name: nameInput.value.trim() || undefined,
+        project_id: idInput.value.trim() || undefined,
       };
+    }
 
-      xhr.upload.onload = () => {
-        bytesEl.textContent = `${formatBytes(selectedFile.size)} / ${formatBytes(selectedFile.size)}`;
-        setServerProcessingStage();
-      };
+    function uploadChunk(uploadId, blob, offset, totalBytes) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        activeXhr = xhr;
+        xhr.open('POST', `/api/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`, true);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 
-      xhr.onload = async () => {
-        activeXhr = null;
-        let data = null;
-        try {
-          data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
-        } catch {
-          data = { error: xhr.responseText || `HTTP ${xhr.status}` };
+        xhr.upload.onprogress = (e) => {
+          if (!e.lengthComputable || canceled) return;
+          const uploaded = Math.min(totalBytes, offset + e.loaded);
+          const pct = totalBytes > 0 ? Math.min(100, Math.round((uploaded / totalBytes) * 100)) : 100;
+          percentEl.textContent = `${pct}%`;
+          barEl.style.width = `${pct}%`;
+          bytesEl.textContent = `${formatBytes(uploaded)} / ${formatBytes(totalBytes)}`;
+        };
+
+        xhr.onload = () => {
+          activeXhr = null;
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve();
+          } else {
+            let msg = `Chunk upload failed (HTTP ${xhr.status}).`;
+            try {
+              const parsed = JSON.parse(xhr.responseText);
+              if (parsed && parsed.error) msg = parsed.error;
+            } catch {}
+            reject(new Error(msg));
+          }
+        };
+
+        xhr.onerror = () => {
+          activeXhr = null;
+          reject(new Error('Network error while uploading chunk.'));
+        };
+
+        xhr.onabort = () => {
+          activeXhr = null;
+          reject(new Error('ABORTED'));
+        };
+
+        xhr.send(blob);
+      });
+    }
+
+    function handleValidationFailure(data) {
+      showFormView();
+      if (data && data.validation) {
+        valContainer.innerHTML = renderXmlValidationHtml(data.validation);
+        const hasFixableEnumIssue =
+          Array.isArray(data.validation.errors) &&
+          data.validation.errors.some((e) => e.code === 'enum_wrong_xml_tag' || e.code === 'invalid_token_value');
+        fixTokensBtn.classList.toggle('hidden', !hasFixableEnumIssue);
+      }
+      errEl.textContent = (data && data.error) || 'XML validation failed.';
+      errEl.classList.remove('hidden');
+    }
+
+    async function pollProcessing(uploadId) {
+      if (canceled) return;
+      try {
+        const res = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}/status`);
+        const s = await res.json();
+        if (canceled) return;
+
+        if (!res.ok) {
+          throw new Error((s && s.error) || `Status check failed (HTTP ${res.status}).`);
         }
 
-        if (xhr.status >= 200 && xhr.status < 300 && data && data.success) {
+        if (s.status === 'processing') {
+          barEl.classList.remove('indeterminate');
+          const pct = Math.max(0, Math.min(99, Number(s.percent) || 0));
+          percentEl.textContent = `${pct}%`;
+          barEl.style.width = `${pct}%`;
+          stepUpload.className = 'upload-step done';
+
+          if (s.phase === 'fixing_tokens') {
+            stageTitle.textContent = 'Converting string → token tags...';
+            bytesEl.textContent = `${formatBytes(s.bytesRead || 0)} / ${formatBytes(s.totalBytes || 0)}`;
+            stepValidate.className = 'upload-step active';
+            stepUncompile.className = 'upload-step';
+          } else if (s.phase === 'saving') {
+            stageTitle.textContent = `Saving ${s.savedTotal || 0} object(s)...`;
+            bytesEl.textContent = `${s.savedCount || 0} / ${s.savedTotal || 0} objects`;
+            stepValidate.className = 'upload-step done';
+            stepUncompile.className = 'upload-step active';
+          } else {
+            stageTitle.textContent = 'Validating & uncompiling...';
+            bytesEl.textContent = `${formatBytes(s.bytesRead || 0)} / ${formatBytes(s.totalBytes || 0)} · ${s.objectCount || 0} objects`;
+            stepValidate.className = 'upload-step active';
+            stepUncompile.className = 'upload-step active';
+          }
+
+          abortBtn.disabled = true;
+          pollTimer = setTimeout(() => pollProcessing(uploadId), 350);
+          return;
+        }
+
+        if (s.status === 'completed' && s.result && s.result.success) {
+          const data = s.result;
+          currentUploadId = null;
+          stepUpload.className = 'upload-step done';
           stepValidate.className = 'upload-step done';
           stepUncompile.className = 'upload-step done';
           stageTitle.textContent = `Uncompiled ${data.importedObjectCount} object(s)`;
+          percentEl.textContent = '100%';
           barEl.classList.remove('indeterminate');
           barEl.style.width = '100%';
           await loadProjects();
@@ -829,26 +913,112 @@
           return;
         }
 
-        showFormView();
-        if (data && data.validation) {
-          valContainer.innerHTML = renderXmlValidationHtml(data.validation);
-          const hasFixableEnumIssue =
-            Array.isArray(data.validation.errors) &&
-            data.validation.errors.some((e) => e.code === 'enum_wrong_xml_tag' || e.code === 'invalid_token_value');
-          fixTokensBtn.classList.toggle('hidden', !hasFixableEnumIssue);
+        if (s.status === 'validation_failed') {
+          // Keep currentUploadId so Convert string → token runs instantly without re-upload
+          handleValidationFailure(s);
+          return;
         }
-        errEl.textContent = (data && data.error) || `Upload failed (HTTP ${xhr.status}).`;
-        errEl.classList.remove('hidden');
-      };
 
-      xhr.onerror = () => {
-        activeXhr = null;
+        // Generic failure
+        currentUploadId = null;
         showFormView();
-        errEl.textContent = 'Network error while uploading file.';
+        errEl.textContent = s.error || 'Import failed.';
         errEl.classList.remove('hidden');
-      };
+      } catch (err) {
+        if (canceled) return;
+        showFormView();
+        errEl.textContent = (err && err.message) || 'Lost connection while processing file.';
+        errEl.classList.remove('hidden');
+      }
+    }
 
-      xhr.send(selectedFile);
+    async function triggerServerComplete(uploadId, autoFixTokens) {
+      stepUpload.className = 'upload-step done';
+      stepValidate.className = 'upload-step active';
+      stepUncompile.className = autoFixTokens ? 'upload-step' : 'upload-step active';
+      stageTitle.textContent = autoFixTokens ? 'Converting string → token tags...' : 'Starting validation & uncompile...';
+      percentEl.textContent = '0%';
+      barEl.style.width = '0%';
+      barEl.classList.add('indeterminate');
+      abortBtn.disabled = true;
+
+      const meta = buildImportMeta();
+      const res = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...meta, auto_fix_tokens: Boolean(autoFixTokens) }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error((data && data.error) || `Failed to start processing (HTTP ${res.status}).`);
+      }
+      pollProcessing(uploadId);
+    }
+
+    async function startUpload(autoFixTokens) {
+      if (!selectedFile && !currentUploadId) {
+        errEl.textContent = 'Select a .rbxlx or .xml file first.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+
+      canceled = false;
+      stopPolling();
+      clearErrors();
+      showProgressView(selectedFile || { name: 'upload.rbxlx', size: 0 });
+
+      try {
+        // Reuse already-uploaded file on server when fixing string → token tags
+        if (autoFixTokens && currentUploadId) {
+          await triggerServerComplete(currentUploadId, true);
+          return;
+        }
+
+        const meta = buildImportMeta();
+        const initRes = await fetch('/api/uploads/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...meta,
+            filename: selectedFile.name || 'upload.rbxlx',
+            totalBytes: selectedFile.size,
+          }),
+        });
+        const initData = await initRes.json();
+        if (!initRes.ok || !initData.uploadId) {
+          throw new Error((initData && initData.error) || `Could not initialize upload (HTTP ${initRes.status}).`);
+        }
+
+        const uploadId = initData.uploadId;
+        const chunkSize = initData.chunkSize || 4 * 1024 * 1024;
+        currentUploadId = uploadId;
+
+        for (let offset = 0; offset < selectedFile.size; offset += chunkSize) {
+          if (canceled) return;
+          const end = Math.min(selectedFile.size, offset + chunkSize);
+          const slice = selectedFile.slice(offset, end);
+          try {
+            await uploadChunk(uploadId, slice, offset, selectedFile.size);
+          } catch (chunkErr) {
+            if (canceled || chunkErr.message === 'ABORTED') return;
+            // One automatic retry on transient chunk glitch
+            await uploadChunk(uploadId, slice, offset, selectedFile.size);
+          }
+        }
+
+        if (canceled) return;
+        bytesEl.textContent = `${formatBytes(selectedFile.size)} / ${formatBytes(selectedFile.size)}`;
+        await triggerServerComplete(uploadId, autoFixTokens);
+      } catch (err) {
+        if (canceled || (err && err.message === 'ABORTED')) return;
+        if (currentUploadId) {
+          discardUploadSession(currentUploadId);
+          currentUploadId = null;
+        }
+        showFormView();
+        errEl.textContent = (err && err.message) || 'Upload failed.';
+        errEl.classList.remove('hidden');
+      }
     }
 
     submitBtn.onclick = () => startUpload(false);
