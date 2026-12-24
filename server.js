@@ -1,57 +1,56 @@
-import express, { Request, Response } from 'express';
-import fs from 'fs';
-import path from 'path';
-import crypto from 'crypto';
-import { createRequire } from 'module';
-import { fileURLToPath } from 'url';
-import dotenv from 'dotenv';
+'use strict';
 
-dotenv.config();
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+require('dotenv').config();
 
-const require = createRequire(import.meta.url);
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Import the pure CommonJS RBXLX Maker MCP Server engine
 const mcp = require('./mcp-server/index.js');
 const { storage, tools, docs, mcpProtocol, seed, constants } = mcp;
 
 const PORT = Number(process.env.PORT) || 3000;
+const PUBLIC_DIR = path.resolve(__dirname, 'public');
 
-function getRequestBaseUrl(req: Request): string {
+function getRequestBaseUrl(req) {
   if (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
     return process.env.APP_URL.replace(/\/+$/, '');
   }
   const protoHeader = req.headers['x-forwarded-proto'];
-  const proto = typeof protoHeader === 'string' ? protoHeader.split(',')[0].trim() : req.protocol || 'http';
+  const proto =
+    typeof protoHeader === 'string'
+      ? protoHeader.split(',')[0].trim()
+      : req.protocol || 'http';
   const hostHeader = req.headers['x-forwarded-host'] || req.headers.host;
-  const host = typeof hostHeader === 'string' ? hostHeader.split(',')[0].trim() : `localhost:${PORT}`;
+  const host =
+    typeof hostHeader === 'string'
+      ? hostHeader.split(',')[0].trim()
+      : `localhost:${PORT}`;
   return `${proto}://${host}`;
 }
 
-function sendError(res: Response, err: unknown) {
-  const errorObj = err as { message?: string; statusCode?: number; validation?: unknown };
-  const status = errorObj?.statusCode || 400;
+function sendError(res, err) {
+  const status = (err && err.statusCode) || 400;
   res.status(status).json({
-    error: errorObj?.message || 'Unexpected server error.',
-    validation: errorObj?.validation,
+    error: (err && err.message) || 'Unexpected server error.',
+    validation: err && err.validation ? err.validation : undefined,
   });
 }
 
 async function startServer() {
-  // Seed one realistic starter Roblox project on first empty boot
-  await seed.ensureSeedProject({
-    baseUrl: process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL'
+  const defaultBaseUrl =
+    process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL'
       ? process.env.APP_URL.replace(/\/+$/, '')
-      : `http://localhost:${PORT}`,
-  });
+      : `http://localhost:${PORT}`;
+
+  // Seed one realistic starter Roblox project on first empty boot
+  await seed.ensureSeedProject({ baseUrl: defaultBaseUrl });
 
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '16mb' }));
 
-  // Keep track of active SSE MCP sessions
-  const sseSessions = new Map<string, Response>();
+  const sseSessions = new Map();
 
   // --- Documentation Endpoints ---
   app.get('/mcp-docs', (req, res) => {
@@ -90,12 +89,12 @@ async function startServer() {
       return res.status(500).json({
         jsonrpc: '2.0',
         id: null,
-        error: { code: -32603, message: (err as Error)?.message || 'Internal MCP error' },
+        error: { code: -32603, message: (err && err.message) || 'Internal MCP error' },
       });
     }
   });
 
-  // --- MCP SSE Transport (for legacy MCP clients) ---
+  // --- MCP SSE Transport (legacy MCP client compatibility) ---
   app.get('/mcp/sse', (req, res) => {
     const sessionId = crypto.randomBytes(12).toString('hex');
     res.setHeader('Content-Type', 'text/event-stream');
@@ -148,7 +147,9 @@ async function startServer() {
 
       const stream = fs.createReadStream(verified.filePath);
       stream.on('error', () => {
-        if (!res.headersSent) res.status(500).json({ error: 'Failed to stream build file.' });
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Failed to stream build file.' });
+        }
       });
       stream.pipe(res);
     } catch (err) {
@@ -173,7 +174,11 @@ async function startServer() {
 
   app.get('/api/projects', async (req, res) => {
     try {
-      const result = await tools.executeTool('project_list', {}, { baseUrl: getRequestBaseUrl(req) });
+      const result = await tools.executeTool(
+        'project_list',
+        {},
+        { baseUrl: getRequestBaseUrl(req) }
+      );
       res.json(result);
     } catch (err) {
       sendError(res, err);
@@ -205,13 +210,12 @@ async function startServer() {
         { baseUrl: getRequestBaseUrl(req) }
       );
       const project = storage.getProject(req.params.id);
+      const baseUrl = getRequestBaseUrl(req);
       res.json({
         ...status,
-        builds: (project.builds || []).map((b: Record<string, unknown>) => ({
+        builds: (project.builds || []).map((b) => ({
           ...b,
-          downloadUrl: tools.buildDownloadUrl(req.params.id, String(b.filename), {
-            baseUrl: getRequestBaseUrl(req),
-          }),
+          downloadUrl: tools.buildDownloadUrl(req.params.id, String(b.filename), { baseUrl }),
         })),
       });
     } catch (err) {
@@ -379,8 +383,8 @@ async function startServer() {
         'project_compile',
         {
           project_id: req.params.id,
-          output_filename: req.body?.output_filename,
-          strict: Boolean(req.body?.strict),
+          output_filename: req.body && req.body.output_filename,
+          strict: Boolean(req.body && req.body.strict),
         },
         { baseUrl: getRequestBaseUrl(req) }
       );
@@ -405,25 +409,15 @@ async function startServer() {
     }
   });
 
-  // --- Frontend Serving (Vite dev middleware in dev, dist/ in prod) ---
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
-  }
+  // --- Static Pure HTML/CSS/JS Studio Web Interface ---
+  app.use(express.static(PUBLIC_DIR));
+
+  app.get('*', (req, res) => {
+    res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
+  });
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`RBXLX Maker MCP Server listening on http://localhost:${PORT}`);
+    console.log(`RBXLX Maker MCP Server (CommonJS) listening on http://localhost:${PORT}`);
     console.log(`MCP endpoint: http://localhost:${PORT}/mcp | Docs: http://localhost:${PORT}/mcp-docs`);
   });
 }
@@ -432,3 +426,5 @@ startServer().catch((err) => {
   console.error('Failed to start RBXLX Maker MCP Server:', err);
   process.exit(1);
 });
+
+module.exports = { startServer };

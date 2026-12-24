@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RBXLX Maker MCP Server</title>
+    <meta
+      name="description"
+      content="A Node.js CommonJS MCP server and dark studio interface that compiles structured Roblox object files into valid downloadable .rbxlx place files."
+    />
+    <meta property="og:title" content="RBXLX Maker MCP Server" />
+    <meta
+      property="og:description"
+      content="A Node.js CommonJS MCP server and dark studio interface that compiles structured Roblox object files into valid downloadable .rbxlx place files."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- 3-zone Top Navigation Bar -->
+      <header class="topbar">
+        <button id="brand-btn" class="brand" type="button">RBXLX Maker</button>
+
+        <nav class="topnav" aria-label="Workspace navigation">
+          <button type="button" class="nav-link active" data-tab="projects">Projects</button>
+          <button type="button" class="nav-link" data-tab="explorer">Explorer</button>
+          <button type="button" class="nav-link" data-tab="validation">Validation</button>
+          <button type="button" class="nav-link" data-tab="builds">Builds</button>
+          <button type="button" class="nav-link" data-tab="docs">MCP Docs</button>
+        </nav>
+
+        <button id="top-compile-btn" type="button" class="btn btn-primary btn-sm" disabled>
+          Compile .rbxlx
+        </button>
+      </header>
+
+      <!-- Secondary Contextual Toolbar -->
+      <div id="context-bar" class="context-bar hidden">
+        <div class="context-left">
+          <span class="muted">Active Project</span>
+          <span aria-hidden="true" class="muted">/</span>
+          <select id="project-switcher" class="select-compact" aria-label="Select active project"></select>
+          <span id="active-project-id" class="mono subtle hide-sm"></span>
+        </div>
+        <a id="context-download-link" class="download-quick hidden" href="#" download></a>
+      </div>
+
+      <!-- Main Viewport -->
+      <main id="main-content" class="main-viewport"></main>
+
+      <!-- Toast Notification -->
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <!-- Modal Root -->
+      <div id="modal-root" class="modal-backdrop hidden"></div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
