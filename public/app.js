@@ -514,9 +514,8 @@
 
   function openImportXmlModal() {
     let mode = 'new';
-    let sourceFilename = '';
-    let lastValidation = null;
-    let validatedXmlSnapshot = '';
+    let selectedFile = null;
+    let activeXhr = null;
 
     const projectOptions = state.projects
       .map(
@@ -530,19 +529,28 @@
         <h2>Import .rbxlx / .xml</h2>
         <button type="button" class="btn btn-ghost btn-xs" id="modal-close">Close</button>
       </div>
-      <div style="display:flex;flex-direction:column;gap:14px;">
+
+      <div id="imp-form-view" style="display:flex;flex-direction:column;gap:14px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
           <div class="mode-switch" role="tablist">
             <button type="button" id="imp-mode-new" class="active">New Project</button>
             <button type="button" id="imp-mode-merge"${state.projects.length === 0 ? ' disabled' : ''}>Merge into Existing</button>
           </div>
-          <span class="subtle" style="font-size:12px;">Validated strictly before uncompiling.</span>
+          <span class="subtle" style="font-size:12px;">Streams directly — no XML preview freeze on large files.</span>
         </div>
 
         <div id="imp-dropzone" class="dropzone" tabindex="0">
-          <div class="dropzone-title" id="imp-drop-label">Drop a .rbxlx or .xml file here, or click to browse</div>
+          <div class="dropzone-title">Drop a .rbxlx or .xml file here, or click to browse</div>
           <div class="dropzone-sub">Binary .rbxl and DOCTYPE/ENTITY declarations are rejected.</div>
           <input id="imp-file" type="file" accept=".rbxlx,.xml,application/xml,text/xml" class="hidden" />
+        </div>
+
+        <div id="imp-file-summary" class="file-summary hidden">
+          <div class="file-summary-meta">
+            <span class="file-summary-name" id="imp-file-name"></span>
+            <span class="file-summary-size" id="imp-file-size"></span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" id="imp-file-clear">Change</button>
         </div>
 
         <div id="imp-new-fields" class="field-row">
@@ -561,58 +569,132 @@
           <select id="imp-target" class="select input-canvas">${projectOptions}</select>
         </div>
 
-        <div class="field">
-          <label for="imp-xml">Raw XML Content</label>
-          <textarea id="imp-xml" class="textarea input-canvas mono" rows="7" spellcheck="false" placeholder="<roblox version=&quot;4&quot;>...</roblox>"></textarea>
-        </div>
-
         <div id="imp-val-container"></div>
         <p id="imp-err" class="state-err hidden" style="font-size:12px;"></p>
 
         <div class="modal-actions" style="justify-content:space-between;">
-          <div class="actions-inline">
-            <button type="button" class="btn btn-secondary" id="imp-validate-btn">Validate XML</button>
-            <button type="button" class="btn btn-secondary hidden" id="imp-fix-tokens-btn">Convert string → token</button>
-          </div>
-          <div class="actions-inline">
+          <button type="button" class="btn btn-secondary hidden" id="imp-fix-tokens-btn">Convert string → token &amp; Uncompile</button>
+          <div class="actions-inline" style="margin-left:auto;">
             <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
-            <button type="button" class="btn btn-primary" id="imp-submit-btn" disabled>Uncompile &amp; Import</button>
+            <button type="button" class="btn btn-primary" id="imp-submit-btn" disabled>Upload &amp; Uncompile</button>
           </div>
         </div>
       </div>
-    `,
-      true
+
+      <div id="imp-progress-view" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="upload-screen">
+          <div class="upload-screen-head">
+            <div class="upload-stage-title" id="imp-stage-title">Uploading file...</div>
+            <div class="upload-percent" id="imp-percent">0%</div>
+          </div>
+          <div class="upload-track">
+            <div class="upload-fill" id="imp-bar"></div>
+          </div>
+          <div class="upload-bytes">
+            <span class="mono" id="imp-bytes">0 B / 0 B</span>
+            <span class="mono subtle" id="imp-progress-file"></span>
+          </div>
+          <div class="upload-steps">
+            <span class="upload-step active" id="imp-step-upload">01 Uploading</span>
+            <span class="upload-step" id="imp-step-validate">02 Validating XML</span>
+            <span class="upload-step" id="imp-step-uncompile">03 Uncompiling</span>
+          </div>
+        </div>
+        <div class="modal-actions" style="margin-top:0;">
+          <button type="button" class="btn btn-ghost" id="imp-abort-btn">Cancel Upload</button>
+        </div>
+      </div>
+    `
     );
 
     const closeBtn = document.getElementById('modal-close');
     const cancelBtn = document.getElementById('modal-cancel');
+    const abortBtn = document.getElementById('imp-abort-btn');
+    const formView = document.getElementById('imp-form-view');
+    const progressView = document.getElementById('imp-progress-view');
     const modeNewBtn = document.getElementById('imp-mode-new');
     const modeMergeBtn = document.getElementById('imp-mode-merge');
     const newFields = document.getElementById('imp-new-fields');
     const mergeFields = document.getElementById('imp-merge-fields');
     const dropzone = document.getElementById('imp-dropzone');
     const fileInput = document.getElementById('imp-file');
-    const dropLabel = document.getElementById('imp-drop-label');
+    const fileSummary = document.getElementById('imp-file-summary');
+    const fileNameEl = document.getElementById('imp-file-name');
+    const fileSizeEl = document.getElementById('imp-file-size');
+    const fileClearBtn = document.getElementById('imp-file-clear');
     const nameInput = document.getElementById('imp-name');
     const idInput = document.getElementById('imp-id');
     const targetSelect = document.getElementById('imp-target');
-    const xmlInput = document.getElementById('imp-xml');
     const valContainer = document.getElementById('imp-val-container');
     const errEl = document.getElementById('imp-err');
-    const valBtn = document.getElementById('imp-validate-btn');
     const fixTokensBtn = document.getElementById('imp-fix-tokens-btn');
     const submitBtn = document.getElementById('imp-submit-btn');
 
-    closeBtn.onclick = closeModal;
-    cancelBtn.onclick = closeModal;
+    const stageTitle = document.getElementById('imp-stage-title');
+    const percentEl = document.getElementById('imp-percent');
+    const barEl = document.getElementById('imp-bar');
+    const bytesEl = document.getElementById('imp-bytes');
+    const progressFileEl = document.getElementById('imp-progress-file');
+    const stepUpload = document.getElementById('imp-step-upload');
+    const stepValidate = document.getElementById('imp-step-validate');
+    const stepUncompile = document.getElementById('imp-step-uncompile');
 
-    function resetValidation() {
-      lastValidation = null;
-      validatedXmlSnapshot = '';
-      submitBtn.disabled = true;
-      fixTokensBtn.classList.add('hidden');
+    function safeClose() {
+      if (activeXhr) {
+        activeXhr.abort();
+        activeXhr = null;
+      }
+      closeModal();
+    }
+
+    closeBtn.onclick = safeClose;
+    cancelBtn.onclick = safeClose;
+
+    abortBtn.onclick = () => {
+      if (activeXhr) {
+        activeXhr.abort();
+        activeXhr = null;
+      }
+      showFormView();
+      errEl.textContent = 'Upload canceled.';
+      errEl.classList.remove('hidden');
+    };
+
+    function showFormView() {
+      progressView.classList.add('hidden');
+      formView.classList.remove('hidden');
+      closeBtn.disabled = false;
+    }
+
+    function showProgressView(file) {
+      formView.classList.add('hidden');
+      progressView.classList.remove('hidden');
+      stageTitle.textContent = 'Uploading file...';
+      percentEl.textContent = '0%';
+      barEl.classList.remove('indeterminate');
+      barEl.style.width = '0%';
+      bytesEl.textContent = `0 B / ${formatBytes(file.size)}`;
+      progressFileEl.textContent = file.name || 'upload.rbxlx';
+      stepUpload.className = 'upload-step active';
+      stepValidate.className = 'upload-step';
+      stepUncompile.className = 'upload-step';
+      abortBtn.disabled = false;
+    }
+
+    function setServerProcessingStage() {
+      stageTitle.textContent = 'Validating & uncompiling...';
+      percentEl.textContent = '100%';
+      barEl.classList.add('indeterminate');
+      stepUpload.className = 'upload-step done';
+      stepValidate.className = 'upload-step active';
+      stepUncompile.className = 'upload-step active';
+      abortBtn.disabled = true;
+    }
+
+    function clearErrors() {
       valContainer.innerHTML = '';
       errEl.classList.add('hidden');
+      fixTokensBtn.classList.add('hidden');
     }
 
     function setMode(next) {
@@ -628,25 +710,28 @@
       if (state.projects.length > 0) setMode('merge');
     };
 
-    function handleFile(file) {
+    function selectFile(file) {
       if (!file) return;
-      sourceFilename = file.name || 'upload.rbxlx';
-      dropLabel.textContent = `${sourceFilename} (${formatBytes(file.size)})`;
+      selectedFile = file;
+      fileNameEl.textContent = file.name || 'upload.rbxlx';
+      fileSizeEl.textContent = formatBytes(file.size);
+      dropzone.classList.add('hidden');
+      fileSummary.classList.remove('hidden');
       if (!nameInput.value.trim()) {
-        nameInput.value = sourceFilename.replace(/\.(rbxlx|xml)$/i, '');
+        nameInput.value = (file.name || '').replace(/\.(rbxlx|xml)$/i, '');
       }
-      resetValidation();
-      const reader = new FileReader();
-      reader.onload = () => {
-        xmlInput.value = String(reader.result || '');
-        runValidate();
-      };
-      reader.onerror = () => {
-        errEl.textContent = 'Failed to read selected file.';
-        errEl.classList.remove('hidden');
-      };
-      reader.readAsText(file);
+      clearErrors();
+      submitBtn.disabled = false;
     }
+
+    fileClearBtn.onclick = () => {
+      selectedFile = null;
+      fileInput.value = '';
+      fileSummary.classList.add('hidden');
+      dropzone.classList.remove('hidden');
+      submitBtn.disabled = true;
+      clearErrors();
+    };
 
     dropzone.onclick = () => fileInput.click();
     dropzone.onkeydown = (e) => {
@@ -664,137 +749,110 @@
       e.preventDefault();
       dropzone.classList.remove('dragover');
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
-        handleFile(e.dataTransfer.files[0]);
+        selectFile(e.dataTransfer.files[0]);
       }
     };
     fileInput.onchange = () => {
-      if (fileInput.files && fileInput.files[0]) handleFile(fileInput.files[0]);
-    };
-    xmlInput.oninput = () => {
-      if (xmlInput.value !== validatedXmlSnapshot) resetValidation();
+      if (fileInput.files && fileInput.files[0]) selectFile(fileInput.files[0]);
     };
 
-    async function runValidate() {
-      const xml = xmlInput.value;
-      errEl.classList.add('hidden');
-      if (!xml.trim()) {
-        errEl.textContent = 'Upload a .rbxlx/.xml file or paste XML content first.';
+    function startUpload(autoFixTokens) {
+      if (!selectedFile) {
+        errEl.textContent = 'Select a .rbxlx or .xml file first.';
         errEl.classList.remove('hidden');
         return;
       }
-      valBtn.disabled = true;
-      valBtn.textContent = 'Validating...';
-      submitBtn.disabled = true;
-      try {
-        const report = await apiRequest('/api/validate-xml', {
-          method: 'POST',
-          body: JSON.stringify({ xml_content: xml }),
-        });
-        lastValidation = report;
-        validatedXmlSnapshot = xml;
-        valContainer.innerHTML = renderXmlValidationHtml(report);
-        const hasFixableEnumIssue =
-          Array.isArray(report.errors) &&
-          report.errors.some((e) => e.code === 'enum_wrong_xml_tag' || e.code === 'invalid_token_value');
-        fixTokensBtn.classList.toggle('hidden', !hasFixableEnumIssue);
-        submitBtn.disabled = !report.valid;
-      } catch (err) {
-        errEl.textContent = err.message;
-        errEl.classList.remove('hidden');
-        valContainer.innerHTML = '';
-        fixTokensBtn.classList.add('hidden');
-        submitBtn.disabled = true;
-      } finally {
-        valBtn.disabled = false;
-        valBtn.textContent = 'Validate XML';
+
+      clearErrors();
+      showProgressView(selectedFile);
+
+      const params = new URLSearchParams();
+      params.set('filename', selectedFile.name || 'upload.rbxlx');
+      if (autoFixTokens) params.set('auto_fix_tokens', 'true');
+
+      let endpoint = '';
+      if (mode === 'merge') {
+        const targetId = targetSelect.value;
+        endpoint = `/api/projects/${encodeURIComponent(targetId)}/import-xml?${params.toString()}`;
+      } else {
+        if (nameInput.value.trim()) params.set('project_name', nameInput.value.trim());
+        if (idInput.value.trim()) params.set('project_id', idInput.value.trim());
+        endpoint = `/api/projects/import-xml?${params.toString()}`;
       }
+
+      const xhr = new XMLHttpRequest();
+      activeXhr = xhr;
+      xhr.open('POST', endpoint, true);
+      xhr.setRequestHeader('Content-Type', 'application/xml');
+
+      xhr.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+        percentEl.textContent = `${pct}%`;
+        barEl.style.width = `${pct}%`;
+        bytesEl.textContent = `${formatBytes(e.loaded)} / ${formatBytes(e.total)}`;
+        if (pct >= 100) {
+          setServerProcessingStage();
+        }
+      };
+
+      xhr.upload.onload = () => {
+        bytesEl.textContent = `${formatBytes(selectedFile.size)} / ${formatBytes(selectedFile.size)}`;
+        setServerProcessingStage();
+      };
+
+      xhr.onload = async () => {
+        activeXhr = null;
+        let data = null;
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch {
+          data = { error: xhr.responseText || `HTTP ${xhr.status}` };
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300 && data && data.success) {
+          stepValidate.className = 'upload-step done';
+          stepUncompile.className = 'upload-step done';
+          stageTitle.textContent = `Uncompiled ${data.importedObjectCount} object(s)`;
+          barEl.classList.remove('indeterminate');
+          barEl.style.width = '100%';
+          await loadProjects();
+          if (data.project && data.project.id) state.activeProjectId = data.project.id;
+          await loadActiveProject();
+          closeModal();
+          notify(
+            `Uncompiled ${data.importedObjectCount} object(s) into "${data.project ? data.project.name : state.activeProjectId}".`,
+            'success'
+          );
+          state.tab = 'explorer';
+          render();
+          return;
+        }
+
+        showFormView();
+        if (data && data.validation) {
+          valContainer.innerHTML = renderXmlValidationHtml(data.validation);
+          const hasFixableEnumIssue =
+            Array.isArray(data.validation.errors) &&
+            data.validation.errors.some((e) => e.code === 'enum_wrong_xml_tag' || e.code === 'invalid_token_value');
+          fixTokensBtn.classList.toggle('hidden', !hasFixableEnumIssue);
+        }
+        errEl.textContent = (data && data.error) || `Upload failed (HTTP ${xhr.status}).`;
+        errEl.classList.remove('hidden');
+      };
+
+      xhr.onerror = () => {
+        activeXhr = null;
+        showFormView();
+        errEl.textContent = 'Network error while uploading file.';
+        errEl.classList.remove('hidden');
+      };
+
+      xhr.send(selectedFile);
     }
 
-    valBtn.onclick = runValidate;
-
-    fixTokensBtn.onclick = async () => {
-      const xml = xmlInput.value;
-      if (!xml.trim()) return;
-      fixTokensBtn.disabled = true;
-      fixTokensBtn.textContent = 'Converting...';
-      errEl.classList.add('hidden');
-      try {
-        const res = await apiRequest('/api/fix-xml-tokens', {
-          method: 'POST',
-          body: JSON.stringify({ xml_content: xml }),
-        });
-        xmlInput.value = res.xml_content;
-        lastValidation = res.validation;
-        validatedXmlSnapshot = res.xml_content;
-        valContainer.innerHTML = renderXmlValidationHtml(res.validation);
-        const stillFixable =
-          res.validation &&
-          Array.isArray(res.validation.errors) &&
-          res.validation.errors.some((e) => e.code === 'enum_wrong_xml_tag' || e.code === 'invalid_token_value');
-        fixTokensBtn.classList.toggle('hidden', !stillFixable);
-        submitBtn.disabled = !(res.validation && res.validation.valid);
-        if (res.fixedCount > 0) {
-          notify(`Converted ${res.fixedCount} Enum property tag(s) to <token>.`, 'success');
-        } else {
-          notify('No auto-convertible Enum tags found.', 'error');
-        }
-      } catch (err) {
-        errEl.textContent = err.message;
-        errEl.classList.remove('hidden');
-      } finally {
-        fixTokensBtn.disabled = false;
-        fixTokensBtn.textContent = 'Convert string → token';
-      }
-    };
-
-    submitBtn.onclick = async () => {
-      if (!lastValidation || !lastValidation.valid || xmlInput.value !== validatedXmlSnapshot) {
-        errEl.textContent = 'Validate the XML successfully before uncompiling.';
-        errEl.classList.remove('hidden');
-        return;
-      }
-      submitBtn.disabled = true;
-      submitBtn.textContent = 'Uncompiling...';
-      errEl.classList.add('hidden');
-      try {
-        let res;
-        if (mode === 'merge') {
-          const targetId = targetSelect.value;
-          res = await apiRequest(`/api/projects/${encodeURIComponent(targetId)}/import-xml`, {
-            method: 'POST',
-            body: JSON.stringify({
-              xml_content: xmlInput.value,
-              source_filename: sourceFilename || undefined,
-            }),
-          });
-        } else {
-          res = await apiRequest('/api/projects/import-xml', {
-            method: 'POST',
-            body: JSON.stringify({
-              xml_content: xmlInput.value,
-              project_name: nameInput.value.trim() || undefined,
-              project_id: idInput.value.trim() || undefined,
-              source_filename: sourceFilename || undefined,
-            }),
-          });
-        }
-        await loadProjects();
-        if (res.project && res.project.id) state.activeProjectId = res.project.id;
-        await loadActiveProject();
-        closeModal();
-        notify(
-          `Uncompiled ${res.importedObjectCount} object(s) into "${res.project ? res.project.name : state.activeProjectId}".`,
-          'success'
-        );
-        state.tab = 'explorer';
-        render();
-      } catch (err) {
-        errEl.textContent = err.message;
-        errEl.classList.remove('hidden');
-        submitBtn.disabled = false;
-        submitBtn.textContent = 'Uncompile & Import';
-      }
-    };
+    submitBtn.onclick = () => startUpload(false);
+    fixTokensBtn.onclick = () => startUpload(true);
   }
 
   function openNewObjectModal() {

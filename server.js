@@ -246,7 +246,7 @@ async function startServer() {
           project_id: meta.project_id || meta.id || req.query.project_id,
           description: meta.description || req.query.description,
           source_filename: meta.source_filename || meta.filename || req.query.filename,
-          auto_fix_tokens: Boolean(meta.auto_fix_tokens),
+          auto_fix_tokens: Boolean(meta.auto_fix_tokens || req.query.auto_fix_tokens === 'true'),
         },
         { baseUrl: getRequestBaseUrl(req) }
       );
@@ -266,7 +266,7 @@ async function startServer() {
           xml_content: xml,
           merge_into_project_id: req.params.id,
           source_filename: meta.source_filename || meta.filename || req.query.filename,
-          auto_fix_tokens: Boolean(meta.auto_fix_tokens),
+          auto_fix_tokens: Boolean(meta.auto_fix_tokens || req.query.auto_fix_tokens === 'true'),
         },
         { baseUrl: getRequestBaseUrl(req) }
       );
